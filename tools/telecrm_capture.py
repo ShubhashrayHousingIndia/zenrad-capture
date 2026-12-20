@@ -1,0 +1,487 @@
+"""Zenrad stage 3: capture TeleCRM leads that changed since the last run into a Google Sheet (approved 20 Dec 2026).
+
+What it does, once per run:
+1. Checks robots.txt, then signs in ONCE with TELECRM_USER / TELECRM_PASS. It stops on a CAPTCHA or other human check,
+   an OTP / MFA prompt, a failed login, an access-denied or rate-limit page, a page on another host, or a changed page.
+   It never retries a login.
+2. Opens the All Leads view from the Filters menu. Column ticks and the sort are for this session only: it never presses
+   "Update view" or any save button, so the team's saved view does not change.
+3. Pass A and pass B each show 12 columns (TeleCRM's limit), sorted newest first by Last Activity On, and read pages until
+   the rows are older than the last run (with an overlap) or the page limit is reached.
+4. Joins the two passes on a key: SHA-256 of Name + Created On + Lead Source. The lead's name is sent to the Sheet (the
+   owner asked for it on 20 Dec 2026), with anything that looks like a phone number or email taken out. Phone, email and
+   call recordings are never read as columns.
+5. Sends the 19 approved columns and the name to the Google Sheet receiver (tools/sheet_receiver.gs) with a shared secret.
+
+Nothing about a lead is printed: the log and the run summary show counts only. Login values and the secret are never
+printed, logged or written.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
+from urllib.robotparser import RobotFileParser
+
+ORIGIN = "https://next.telecrm.in"
+ALLOWED_HOSTS = {"next.telecrm.in"}
+LOGIN_PATH = "/auth"
+ROBOTS_PATHS = ["/auth", "/defaulteid/views/all-leads-v2"]
+IST = timezone(timedelta(hours=5, minutes=30))
+
+# The view's saved columns, checked before anything is ticked (a different set means the page changed).
+SAVED_COLUMNS = ["Name", "Status", "Rating", "Assignee", "Created On"]
+KEY_COLUMNS = ["Name", "Created On", "Lead Source"]
+PASS_A_TICK = ["Lead Source", "Last Activity On", "Lead Type", "Interested Project", "Next Follow-up On",
+               "Site Visit Schedule Date", "Site Visit Done Date"]
+PASS_B_UNTICK = ["Status", "Rating", "Assignee"]
+PASS_B_TICK = ["Lead Source", "Last Activity On", "First Call", "First Successful Call", "Calls Count",
+               "Connected Call Count", "Total Call Duration", "Facebook Campaign", "Facebook Ad Set Name", "Facebook Ad"]
+# The 19 approved columns, in Sheet order. Name is sent separately (see clean_name).
+CAPTURE_COLUMNS = ["Status", "Rating", "Assignee", "Lead Source", "Lead Type", "Interested Project", "Created On",
+                   "Last Activity On", "Next Follow-up On", "Site Visit Schedule Date", "Site Visit Done Date",
+                   "First Call", "First Successful Call", "Calls Count", "Connected Call Count", "Total Call Duration",
+                   "Facebook Campaign", "Facebook Ad Set Name", "Facebook Ad"]
+DATE_COLUMNS = {"Created On", "Last Activity On", "Next Follow-up On", "Site Visit Schedule Date",
+                "Site Visit Done Date", "First Call", "First Successful Call"}
+NEVER_READ = re.compile(r"phone|mobile|e-?mail|recording|whatsapp|address|alternate", re.I)
+
+CHALLENGE_HINTS = ("captcha", "recaptcha", "hcaptcha", "turnstile", "challenges.cloudflare", "arkoselabs", "geetest")
+OTP_TEXT = re.compile(r"\b(otp|one[- ]time (pass)?code|verification code|enter (the )?code|two[- ]factor|2fa|"
+                      r"authenticator)\b", re.I)
+BLOCK_TEXT = re.compile(r"\b(access denied|forbidden|too many requests|rate limit(ed)?|temporarily blocked|"
+                        r"unusual (traffic|activity))\b", re.I)
+DATE_RX = re.compile(r"(\d{2})/(\d{2})/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])?)?")
+# Created On is shown as "1h ago Dec 20, 2026 · 06:39 PM" (seen 20 Dec 2026).
+MONTH_RX = re.compile(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? (\d{1,2}), (\d{4})"
+                      r"(?:\s*\W?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])?)?")
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+PHONEISH = re.compile(r"[\d][\d\s\-+().]{8,}[\d]")
+
+# Limits. The environment can lower them, never raise them past the hard caps.
+HARD_MAX_PAGES = 40
+OVERLAP = timedelta(minutes=15)
+FIRST_RUN_WINDOW = timedelta(hours=24)
+
+
+# Stops that can clear by themselves; every other stop switches the schedule off until a person turns it back on.
+TRANSIENT = ("could not reach the Sheet receiver", "the Sheet receiver did not answer", "could not read robots.txt")
+
+
+class Stop(Exception):
+    """A stop condition: the run ends here, writes nothing, and says why."""
+
+
+def env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(os.environ.get(name, default))
+    except ValueError:
+        value = default
+    return max(low, min(high, value))
+
+
+def lead_key(name: str, created_on: str, lead_source: str) -> str:
+    raw = "\x1f".join(" ".join(x.split()).lower() for x in (name, created_on, lead_source))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def parse_when(text: str) -> datetime | None:
+    """TeleCRM shows "4s ago 20/12/2026 15:53:30" or "1h ago Dec 20, 2026 · 06:39 PM", in India time."""
+    m = DATE_RX.search(text or "")
+    if m:
+        day, month, year, hour, minute, second, ampm = m.groups()
+    else:
+        m = MONTH_RX.search(text or "")
+        if not m:
+            return None
+        mon, day, year, hour, minute, second, ampm = m.groups()
+        month = MONTHS.index(mon) + 1
+    h = int(hour or 0)
+    if ampm:
+        h = h % 12 + (12 if ampm.lower() == "pm" else 0)
+    try:
+        return datetime(int(year), int(month), int(day), h, int(minute or 0), int(second or 0), tzinfo=IST)
+    except ValueError:
+        return None
+
+
+def clean_value(column: str, text: str) -> str:
+    text = " ".join((text or "").split())
+    if text in {"--", "-", "—"}:
+        return ""
+    if column in DATE_COLUMNS:
+        when = parse_when(text)
+        return when.isoformat() if when else ""
+    if looks_personal(text):  # never pass on anything that looks like an email or phone number
+        return ""
+    return text[:200]
+
+
+def clean_name(text: str) -> str:
+    """The lead's name with any email or phone-like run taken out."""
+    text = re.sub(r"\S+@\S+", " ", text or "")
+    text = re.sub(r"\+?[\d][\d\s\-+().]{8,}[\d]", lambda m: " " if sum(ch.isdigit() for ch in m.group()) >= 10 else m.group(), text)
+    return " ".join(text.split())[:120]
+
+
+def looks_personal(text: str) -> bool:
+    if "@" in text:
+        return True
+    return any(sum(ch.isdigit() for ch in m.group()) >= 10 for m in PHONEISH.finditer(text))
+
+
+def header_base(text: str) -> str:
+    """Header text without sort hints or counters, e.g. "Created On 1" -> "Created On"."""
+    return re.sub(r"\s+\d+$", "", " ".join((text or "").split()))
+
+
+# ----- browser helpers -------------------------------------------------------------------------------------------
+
+LEAF_TEXTS_JS = """() => {
+  const out = new Set();
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    const el = n.parentElement;
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const x = (n.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (x && x.length <= 50) out.add(x);
+  }
+  return [...out];
+}"""
+HEADERS_JS = """() => [...document.querySelectorAll('th, [role=columnheader]')].filter(h => h.getClientRects().length)
+    .map(h => (h.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean)"""
+ROWS_JS = """(wanted) => {
+  const hs = [...document.querySelectorAll('th, [role=columnheader]')].filter(h => h.getClientRects().length);
+  const names = hs.map(h => (h.innerText || '').replace(/\\s+/g, ' ').trim().replace(/\\s+\\d+$/, ''));
+  const idx = wanted.map(w => names.indexOf(w));
+  const rows = [...document.querySelectorAll('tbody tr')].filter(r => r.getClientRects().length && r.querySelector('td'));
+  const offset = rows.length ? rows[0].querySelectorAll('td').length - hs.length : 0;
+  return rows.map(r => { const tds = r.querySelectorAll('td');
+    return idx.map(i => i < 0 || !tds[i + offset] ? null : (tds[i + offset].innerText || '').replace(/\\s+/g, ' ').trim()); });
+}"""
+SORT_ICON_JS = """(name) => { const h = [...document.querySelectorAll('th, [role=columnheader]')]
+    .find(e => (e.innerText || '').replace(/\\s+/g, ' ').trim().startsWith(name));
+  if (!h) return null;
+  return [...h.querySelectorAll('[class*=sort], [class*=arrow]')].map(i => i.getAttribute('class') || '').join(' '); }"""
+POPUP = ("[role=dialog], [role=menu], [role=listbox], .ant-popover, .ant-dropdown, [class*=popover], "
+         "[class*=dropdown-menu], [class*=modal]")
+
+
+def pause(page, low: float = 2.5, high: float = 5.0) -> None:
+    page.wait_for_timeout(int(random.uniform(low, high) * 1000))  # a person's pace
+
+
+def check_page(page) -> None:
+    """Raise Stop on any stop condition."""
+    host = urlsplit(page.url).hostname
+    if host not in ALLOWED_HOSTS:
+        raise Stop("left the allowed host")
+    if urlsplit(page.url).path.rstrip("/") == LOGIN_PATH or page.locator("input[type=password]").count():
+        raise Stop("login page appeared")
+    markup = page.content().lower()
+    if any(h in markup for h in CHALLENGE_HINTS):
+        raise Stop("CAPTCHA or human check appeared; a person must deal with it in the browser")
+    try:
+        body = page.locator("body").inner_text(timeout=5000)
+    except Exception:
+        body = ""
+    if OTP_TEXT.search(body):
+        raise Stop("verification code requested")
+    if BLOCK_TEXT.search(body):
+        raise Stop("access denied or rate limit")
+
+
+def click_text(page, pattern: str) -> bool:
+    rx = re.compile(pattern, re.I)
+    loc = page.locator("a, button, [role=button], [role=menuitem], [role=tab], li").filter(has_text=rx)
+    for i in range(min(loc.count(), 20)):
+        el = loc.nth(i)
+        try:
+            if el.is_visible() and rx.search((el.inner_text(timeout=2000) or "").strip()):
+                el.click(timeout=10000)
+                pause(page, 4, 6)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def sign_in_once(page, user: str, password: str) -> None:
+    page.goto(ORIGIN + LOGIN_PATH, wait_until="domcontentloaded", timeout=45000)
+    try:  # the login page is an app that can take a while to draw; wait for it, within a bound
+        page.wait_for_selector("input[type=password]", state="visible", timeout=20000)
+    except Exception:
+        pass
+    pause(page, 2, 4)
+    email = page.locator("input[type=email]")
+    pwd = page.locator("input[type=password]")
+    button = page.get_by_role("button", name=re.compile(r"^\s*log\s*in\s*$", re.I))
+    if not (email.count() and pwd.count() and button.count()):
+        if urlsplit(page.url).hostname not in ALLOWED_HOSTS:
+            raise Stop("the login page sent the browser to another host")
+        markup = page.content().lower()
+        if any(h in markup for h in CHALLENGE_HINTS):
+            raise Stop("CAPTCHA or human check on the login page; a person must deal with it in the browser")
+        body = page.locator("body").inner_text(timeout=5000) if page.locator("body").count() else ""
+        if BLOCK_TEXT.search(body):
+            raise Stop("access denied or rate limit on the login page")
+        raise Stop("login form not found (fields seen: email %d, password %d, Login button %d; path %s)"
+                   % (email.count(), pwd.count(), button.count(), urlsplit(page.url).path[:40]))
+    email.first.fill(user)
+    pwd.first.fill(password)
+    button.first.click()
+    for _ in range(30):
+        page.wait_for_timeout(1000)
+        if urlsplit(page.url).path.rstrip("/") != LOGIN_PATH:
+            break
+    page.wait_for_timeout(4000)
+    if urlsplit(page.url).path.rstrip("/") == LOGIN_PATH:
+        raise Stop("login failed or needs another step (not retried)")
+    if page.locator("input[autocomplete=one-time-code], input[maxlength='1']").count():
+        raise Stop("verification code requested")
+    check_page(page)
+
+
+def open_leads(page) -> None:
+    if not click_text(page, r"^\s*filters\s*$"):
+        raise Stop("Filters menu not found (page changed)")
+    check_page(page)
+    headers = [header_base(h) for h in page.evaluate(HEADERS_JS)]
+    if headers != SAVED_COLUMNS:
+        raise Stop("the All Leads view has different columns than expected (page changed)")
+
+
+def set_columns(page, untick: list[str], tick: list[str], expected: list[str]) -> None:
+    if not (click_text(page, r"^\s*columns\b") or _click_columns_text(page)):
+        raise Stop("Columns button not found (page changed)")
+    pops = page.locator(POPUP).filter(has=page.get_by_text(re.compile(r"available columns|selected columns", re.I)))
+    scope = pops.last if pops.count() else page
+    for name in untick + tick:
+        loc = scope.get_by_text(name, exact=True)
+        if not (loc.count() and loc.first.is_visible()):
+            raise Stop("a column is missing from the picker (page changed)")
+        loc.first.click(timeout=5000)
+        page.wait_for_timeout(int(random.uniform(600, 1200)))
+    page.keyboard.press("Escape")
+    pause(page, 2, 3)
+    check_page(page)
+    headers = [header_base(h) for h in page.evaluate(HEADERS_JS)]
+    if sorted(headers) != sorted(expected):
+        raise Stop("the columns did not show as expected (page changed or column limit)")
+    for h in headers:
+        if NEVER_READ.search(h):
+            raise Stop("a column that must never be read is showing")
+
+
+def _click_columns_text(page) -> bool:
+    target = page.get_by_text(re.compile(r"^\s*columns\s*\d*\s*$", re.I))
+    for i in range(min(target.count(), 5)):
+        if target.nth(i).is_visible():
+            target.nth(i).click(timeout=10000)
+            pause(page, 3, 4)
+            return True
+    return False
+
+
+def sort_newest_first(page) -> None:
+    header = page.locator("th, [role=columnheader]").filter(has_text=re.compile(r"^\s*Last Activity On"))
+    if not header.count():
+        raise Stop("Last Activity On header not found")
+    header.first.click(timeout=5000)
+    pause(page, 3, 5)
+    check_page(page)
+    if "arrow-down" not in (page.evaluate(SORT_ICON_JS, "Last Activity On") or ""):
+        raise Stop("could not sort by Last Activity On newest first (page changed)")
+
+
+def read_pass(page, wanted: list[str], since: datetime, max_pages: int) -> tuple[list[list[str | None]], int, bool]:
+    """Read rows page by page until they are older than `since`. Returns rows, pages read, and whether it reached
+    `since` (False means it hit the page limit first)."""
+    out: list[list[str | None]] = []
+    last_col = wanted.index("Last Activity On")
+    for page_no in range(1, max_pages + 1):
+        rows = page.evaluate(ROWS_JS, wanted)
+        if rows and any(c is None for c in rows[0]):
+            raise Stop("could not find all columns in the rows (page changed)")
+        for row in rows:
+            when = parse_when(row[last_col] or "")
+            if when is not None and when < since:
+                return out, page_no, True
+            out.append(row)
+        if not rows:
+            return out, page_no, True
+        nxt = page.get_by_role("button", name=re.compile(r"^\s*next page\s*$", re.I))
+        if not nxt.count() or not nxt.first.is_enabled():
+            return out, page_no, True
+        nxt.first.click(timeout=10000)
+        pause(page, 3, 6)
+        check_page(page)
+    return out, max_pages, False
+
+
+def collect(rows_a, rows_b, cols_a, cols_b) -> dict[str, dict[str, str]]:
+    records: dict[str, dict[str, str]] = {}
+    for cols, rows in ((cols_a, rows_a), (cols_b, rows_b)):
+        for row in rows:
+            cell = dict(zip(cols, row))
+            key = lead_key(cell["Name"] or "", clean_value("Created On", cell["Created On"] or ""),
+                           cell["Lead Source"] or "")
+            rec = records.setdefault(key, {})
+            rec["Name"] = clean_name(cell["Name"] or "")
+            for col in cols:
+                if col in CAPTURE_COLUMNS:
+                    rec[col] = clean_value(col, cell[col] or "")
+    return records
+
+
+# ----- the receiver -----------------------------------------------------------------------------------------------
+
+def call_receiver(url: str, secret: str, payload: dict) -> dict:
+    host = urlsplit(url).hostname or ""
+    if urlsplit(url).scheme != "https" or host != "script.google.com":
+        raise Stop("the receiver address must be an https://script.google.com web app")
+    body = json.dumps({"secret": secret, **payload}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:  # Apps Script answers through one redirect
+            final_host = urlsplit(resp.geturl()).hostname or ""
+            if final_host not in {"script.google.com", "script.googleusercontent.com"}:
+                raise Stop("the receiver redirected to an unexpected host")
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.URLError as e:
+        raise Stop("could not reach the Sheet receiver (" + type(e).__name__ + ")") from None
+    except TimeoutError:
+        raise Stop("the Sheet receiver did not answer within 3 minutes (it may still have saved the rows)") from None
+    except json.JSONDecodeError:
+        raise Stop("the Sheet receiver did not answer with JSON (check the web app deployment)") from None
+    if not data.get("ok"):
+        raise Stop("the Sheet receiver refused the request: " + str(data.get("error", "unknown"))[:80])
+    return data
+
+
+def check_robots() -> None:
+    rp = RobotFileParser()
+    try:
+        with urllib.request.urlopen(ORIGIN + "/robots.txt", timeout=20) as resp:
+            rp.parse(resp.read().decode("utf-8", "replace").splitlines())
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise Stop("robots.txt is blocked") from None
+        rp.parse([])  # no robots.txt: allowed
+    except urllib.error.URLError:
+        raise Stop("could not read robots.txt") from None
+    for path in ROBOTS_PATHS:
+        if not rp.can_fetch("*", ORIGIN + path):
+            raise Stop("robots.txt disallows " + path)
+
+
+def run() -> dict:
+    from playwright.sync_api import sync_playwright
+
+    user, password = os.environ.get("TELECRM_USER", ""), os.environ.get("TELECRM_PASS", "")
+    url, secret = os.environ.get("SHEET_WEBHOOK_URL", ""), os.environ.get("SHEET_SECRET", "")
+    if not (user and password and url and secret):
+        raise Stop("TELECRM_USER, TELECRM_PASS, SHEET_WEBHOOK_URL and SHEET_SECRET must all be set")
+    max_pages = env_int("CAPTURE_MAX_PAGES", 15, 1, HARD_MAX_PAGES)
+    started = datetime.now(IST)
+
+    state = call_receiver(url, secret, {"action": "watermark"})
+    mark = parse_when_iso(state.get("watermark"))
+    since = (mark - OVERLAP) if mark else (started - FIRST_RUN_WINDOW)
+    redo_hours = env_int("CAPTURE_SINCE_HOURS", 0, 0, 72)  # one-off re-read, e.g. to fill a new column
+    if redo_hours:
+        since = started - timedelta(hours=redo_hours)
+
+    check_robots()
+    report: dict = {"since": since.isoformat(timespec="minutes"), "max_pages": max_pages}
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=os.environ.get("CAPTURE_HEADLESS", "1") == "1")
+        context = browser.new_context(viewport={"width": 1600, "height": 900}, accept_downloads=False)
+        page = context.new_page()
+        try:
+            sign_in_once(page, user, password)
+            del user, password
+            open_leads(page)
+            cols_a = SAVED_COLUMNS + PASS_A_TICK
+            set_columns(page, [], PASS_A_TICK, cols_a)
+            sort_newest_first(page)
+            rows_a, pages_a, done_a = read_pass(page, cols_a, since, max_pages)
+
+            page.reload(wait_until="domcontentloaded", timeout=45000)  # back to the saved view
+            pause(page, 6, 8)
+            check_page(page)
+            if [header_base(h) for h in page.evaluate(HEADERS_JS)] != SAVED_COLUMNS:
+                raise Stop("the view did not go back to its saved columns after reload")
+            cols_b = [c for c in SAVED_COLUMNS if c not in PASS_B_UNTICK] + PASS_B_TICK
+            set_columns(page, PASS_B_UNTICK, PASS_B_TICK, cols_b)
+            sort_newest_first(page)
+            rows_b, pages_b, done_b = read_pass(page, cols_b, since, max_pages)
+        finally:
+            context.close()
+            browser.close()
+
+    records = collect(rows_a, rows_b, cols_a, cols_b)
+    newest = max((parse_when_iso(r.get("Last Activity On")) for r in records.values() if r.get("Last Activity On")),
+                 default=None)
+    rows = [{"lead_key": k, **r} for k, r in records.items()]
+    # If a pass hit the page limit, keep the old watermark so the next run catches up instead of skipping leads.
+    # The first run has no old watermark: it starts from what it read (older leads are not backfilled).
+    moved = bool(newest and ((done_a and done_b) or not mark or redo_hours))
+    if moved and mark and newest < mark:
+        moved = False  # never move the watermark backwards
+    watermark = newest.isoformat() if moved else (mark.isoformat() if mark else None)
+    result = call_receiver(url, secret, {"action": "upsert", "columns": CAPTURE_COLUMNS, "rows": rows,
+                                         "watermark": watermark, "captured_at": started.isoformat(timespec="seconds")})
+    report.update({"pass_a": {"rows": len(rows_a), "pages": pages_a, "reached_last_run": done_a},
+                   "pass_b": {"rows": len(rows_b), "pages": pages_b, "reached_last_run": done_b},
+                   "leads_sent": len(rows), "added": result.get("added"), "updated": result.get("updated"),
+                   "watermark_moved": moved})
+    return report
+
+
+def parse_when_iso(value) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def main() -> int:
+    secrets = [os.environ.get(k) for k in ("TELECRM_USER", "TELECRM_PASS", "SHEET_SECRET", "SHEET_WEBHOOK_URL")]
+    try:
+        report, code = {"result": "done", **run()}, 0
+    except Stop as e:
+        report, code = {"result": "stopped", "reason": str(e)}, 1
+        if not str(e).startswith(TRANSIENT):  # needs a person: tell the workflow to switch the schedule off
+            report["schedule_switched_off"] = True
+            out = os.environ.get("GITHUB_OUTPUT")
+            if out:
+                with open(out, "a", encoding="utf-8") as fh:
+                    fh.write("pause=true\n")
+    except Exception as e:  # Playwright messages can quote page content, so keep only the error type
+        report, code = {"result": "error", "type": type(e).__name__}, 1
+    text = json.dumps(report, indent=2)
+    for s in secrets:
+        if s and len(s) >= 3:
+            text = text.replace(s, "[redacted]")
+    print(text)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write("# TeleCRM capture\n\nCounts only; no lead details are shown.\n\n```json\n" + text + "\n```\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
