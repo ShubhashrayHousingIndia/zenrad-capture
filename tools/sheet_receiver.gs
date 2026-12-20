@@ -15,7 +15,7 @@ const COLUMNS = ['Status', 'Rating', 'Assignee', 'Lead Source', 'Lead Type', 'In
   'Last Activity On', 'Next Follow-up On', 'Site Visit Schedule Date', 'Site Visit Done Date', 'First Call',
   'First Successful Call', 'Calls Count', 'Connected Call Count', 'Total Call Duration', 'Facebook Campaign',
   'Facebook Ad Set Name', 'Facebook Ad'];
-const HEADER = [KEY].concat(COLUMNS, ['captured_at', 'Name']);  // Name added 20 Dec 2026 at the owner's request
+const HEADER = [KEY].concat(COLUMNS, ['captured_at', 'Name', 'TeleCRM ID']);  // Name added 20 Dec 2026 at the owner's request
 const MAX_ROWS_PER_CALL = 2000;
 
 function doPost(e) {
@@ -28,6 +28,20 @@ function doPost(e) {
 
     if (body.action === 'watermark') {
       return reply({ok: true, watermark: props.getProperty('WATERMARK') || null});
+    }
+    if (body.action === 'ids') {
+      // Which of these lead keys already have a TeleCRM ID in the Sheet.
+      const want = new Set((Array.isArray(body.keys) ? body.keys : []).slice(0, 500).map(String));
+      const sheet = tab();
+      const last = sheet.getLastRow();
+      const ids = {};
+      if (last > 1 && want.size) {
+        const col = HEADER.indexOf('TeleCRM ID') + 1;
+        const keys = sheet.getRange(2, 1, last - 1, 1).getValues();
+        const vals = sheet.getRange(2, col, last - 1, 1).getValues();
+        keys.forEach((k, i) => { if (want.has(k[0]) && vals[i][0]) ids[k[0]] = vals[i][0]; });
+      }
+      return reply({ok: true, ids: ids});
     }
     if (body.action !== 'upsert') return reply({ok: false, error: 'unknown action'});
     if (JSON.stringify(body.columns) !== JSON.stringify(COLUMNS)) return reply({ok: false, error: 'column list changed'});
@@ -48,7 +62,7 @@ function doPost(e) {
       rows.forEach(r => {
         const key = String(r[KEY] || '');
         if (!/^[0-9a-f]{64}$/.test(key)) return;
-        const values = [key].concat(COLUMNS.map(c => clean(r[c])), [capturedAt, cleanName(r.Name)]);
+        const values = [key].concat(COLUMNS.map(c => clean(r[c])), [capturedAt, cleanName(r.Name), cleanId(r['TeleCRM ID'])]);
         if (where.has(key) && where.get(key) >= 0) {
           const old = table[where.get(key)];
           // A pass that did not see a column sends nothing for it: keep the value already there.
@@ -113,6 +127,12 @@ function cleanName(v) {
   s = s.replace(/\s+/g, ' ').trim().slice(0, 120);
   if (/^[=+\-@]/.test(s)) s = "'" + s;
   return s;
+}
+
+// A TeleCRM lead ID: exactly 24 hex characters, or nothing.
+function cleanId(v) {
+  const s = String(v === undefined || v === null ? '' : v).trim().toLowerCase();
+  return /^[0-9a-f]{24}$/.test(s) ? s : '';
 }
 
 function sameText(a, b) {

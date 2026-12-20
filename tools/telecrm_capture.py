@@ -8,6 +8,8 @@ What it does, once per run:
    "Update view" or any save button, so the team's saved view does not change.
 3. Pass A and pass B each show 12 columns (TeleCRM's limit), sorted newest first by Last Activity On, and read pages until
    the rows are older than the last run (with an overlap) or the page limit is reached.
+   Pass A also finds each new lead's TeleCRM ID: it opens the lead by clicking its name, reads the ID from the page
+   address and closes it again (IDs already in the Sheet are not opened again; at most 40 leads per run).
 4. Joins the two passes on a key: SHA-256 of Name + Created On + Lead Source. The lead's name is sent to the Sheet (the
    owner asked for it on 20 Dec 2026), with anything that looks like a phone number or email taken out. Phone, email and
    call recordings are never read as columns.
@@ -69,6 +71,8 @@ PHONEISH = re.compile(r"[\d][\d\s\-+().]{8,}[\d]")
 
 # Limits. The environment can lower them, never raise them past the hard caps.
 HARD_MAX_PAGES = 40
+HARD_MAX_OPENS = 60   # most leads opened per run to read their TeleCRM ID
+LEAD_ID_RX = re.compile(r"/l/([0-9a-f]{24})(?:[/?#]|$)")
 OVERLAP = timedelta(minutes=15)
 FIRST_RUN_WINDOW = timedelta(hours=24)
 
@@ -165,10 +169,12 @@ ROWS_JS = """(wanted) => {
   const hs = [...document.querySelectorAll('th, [role=columnheader]')].filter(h => h.getClientRects().length);
   const names = hs.map(h => (h.innerText || '').replace(/\\s+/g, ' ').trim().replace(/\\s+\\d+$/, ''));
   const idx = wanted.map(w => names.indexOf(w));
-  const rows = [...document.querySelectorAll('tbody tr')].filter(r => r.getClientRects().length && r.querySelector('td'));
-  const offset = rows.length ? rows[0].querySelectorAll('td').length - hs.length : 0;
-  return rows.map(r => { const tds = r.querySelectorAll('td');
-    return idx.map(i => i < 0 || !tds[i + offset] ? null : (tds[i + offset].innerText || '').replace(/\\s+/g, ' ').trim()); });
+  const all = [...document.querySelectorAll('tbody tr')];
+  const rows = all.map((r, i) => [r, i]).filter(([r]) => r.getClientRects().length && r.querySelector('td'));
+  const offset = rows.length ? rows[0][0].querySelectorAll('td').length - hs.length : 0;
+  return rows.map(([r, i]) => { const tds = r.querySelectorAll('td');
+    return {i: i, td: idx.map(j => j + offset), cells: idx.map(j => j < 0 || !tds[j + offset] ? null
+      : (tds[j + offset].innerText || '').replace(/\\s+/g, ' ').trim())}; });
 }"""
 SORT_ICON_JS = """(name) => { const h = [...document.querySelectorAll('th, [role=columnheader]')]
     .find(e => (e.innerText || '').replace(/\\s+/g, ' ').trim().startsWith(name));
@@ -305,21 +311,25 @@ def sort_newest_first(page) -> None:
         raise Stop("could not sort by Last Activity On newest first (page changed)")
 
 
-def read_pass(page, wanted: list[str], since: datetime, max_pages: int) -> tuple[list[list[str | None]], int, bool]:
+def read_pass(page, wanted: list[str], since: datetime, max_pages: int, ids=None) -> tuple[list[list[str | None]], int, bool]:
     """Read rows page by page until they are older than `since`. Returns rows, pages read, and whether it reached
-    `since` (False means it hit the page limit first)."""
+    `since` (False means it hit the page limit first). With `ids`, also reads each new lead's TeleCRM ID."""
     out: list[list[str | None]] = []
     last_col = wanted.index("Last Activity On")
     for page_no in range(1, max_pages + 1):
         rows = page.evaluate(ROWS_JS, wanted)
-        if rows and any(c is None for c in rows[0]):
+        if rows and any(c is None for c in rows[0]["cells"]):
             raise Stop("could not find all columns in the rows (page changed)")
+        fresh = []
         for row in rows:
-            when = parse_when(row[last_col] or "")
+            when = parse_when(row["cells"][last_col] or "")
             if when is not None and when < since:
-                return out, page_no, True
-            out.append(row)
-        if not rows:
+                break
+            fresh.append(row)
+        if ids is not None and fresh:
+            ids.read_page(page, wanted, fresh)
+        out.extend(r["cells"] for r in fresh)
+        if len(fresh) < len(rows) or not rows:
             return out, page_no, True
         nxt = page.get_by_role("button", name=re.compile(r"^\s*next page\s*$", re.I))
         if not nxt.count() or not nxt.first.is_enabled():
@@ -330,7 +340,91 @@ def read_pass(page, wanted: list[str], since: datetime, max_pages: int) -> tuple
     return out, max_pages, False
 
 
-def collect(rows_a, rows_b, cols_a, cols_b) -> dict[str, dict[str, str]]:
+class LeadIds:
+    """Finds each lead's TeleCRM ID. IDs already in the Sheet are looked up there; for a new lead it opens the lead
+    (as a person would, by clicking its name), reads the ID from the page address, and closes it again. Nothing is
+    typed or changed. At most `max_opens` leads are opened per run; the rest wait for the next run."""
+
+    def __init__(self, ask, max_opens: int):
+        self.ask, self.max_opens = ask, max_opens
+        self.found: dict[str, str] = {}
+        self.known = self.opened = self.pending = 0
+        self.side_effect: bool | None = None
+        self.broken = False
+        self.receiver_too_old = False
+
+    def lookup(self, keys: list[str]) -> dict:
+        try:
+            return self.ask(keys)
+        except Stop as e:
+            if "unknown action" in str(e):  # the Sheet receiver has not been updated yet: skip IDs this run
+                self.receiver_too_old = True
+                return {}
+            raise
+
+    def read_page(self, page, wanted: list[str], rows: list[dict]) -> None:
+        ni, ci, si, li = (wanted.index(c) for c in ("Name", "Created On", "Lead Source", "Last Activity On"))
+        keys = [lead_key(r["cells"][ni] or "", clean_value("Created On", r["cells"][ci] or ""), r["cells"][si] or "")
+                for r in rows]
+        if self.receiver_too_old:
+            return
+        have = self.lookup(keys)
+        if self.receiver_too_old:
+            return
+        self.known += sum(1 for k in keys if have.get(k))
+        for key, row in zip(keys, rows):
+            if have.get(key) or key in self.found:
+                continue
+            if self.broken or self.opened >= self.max_opens:
+                self.pending += 1
+                continue
+            lead_id = self._open(page, row, ni, li)
+            if lead_id:
+                self.found[key] = lead_id
+            else:
+                self.pending += 1
+
+    def _open(self, page, row: dict, name_idx: int, last_idx: int) -> str:
+        before_url, before_last = page.url, row["cells"][last_idx]
+        cell = page.locator("tbody tr").nth(row["i"]).locator("td").nth(row["td"][name_idx])
+        link = cell.locator("a")
+        try:
+            (link.first if link.count() else cell).click(timeout=8000)
+            for _ in range(16):  # up to ~8 s for the lead to open
+                page.wait_for_timeout(500)
+                m = LEAD_ID_RX.search(urlsplit(page.url).path)
+                if m:
+                    break
+            else:
+                m = None
+            check_page(page)
+            pause(page, 1.5, 3)  # a person glancing at the lead
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(1500)
+            if LEAD_ID_RX.search(urlsplit(page.url).path):
+                page.go_back(timeout=20000)
+                page.wait_for_timeout(2500)
+            check_page(page)
+        except Stop:
+            raise
+        except Exception:
+            self.broken = True
+            return ""
+        self.opened += 1
+        # The list must still be the same view, sorted the same way; otherwise stop opening leads this run.
+        if LEAD_ID_RX.search(urlsplit(page.url).path) or "arrow-down" not in (page.evaluate(SORT_ICON_JS, "Last Activity On") or ""):
+            self.broken = True
+        if self.side_effect is None:  # does viewing a lead change its Last Activity? (checked once per run)
+            try:
+                after = page.locator("tbody tr").nth(row["i"]).locator("td").nth(row["td"][last_idx]).inner_text(timeout=3000)
+                self.side_effect = " ".join(after.split()) != (before_last or "")
+            except Exception:
+                pass
+        return m.group(1) if m else ""
+
+
+def collect(rows_a, rows_b, cols_a, cols_b, found_ids: dict[str, str] | None = None) -> dict[str, dict[str, str]]:
+    found_ids = found_ids or {}
     records: dict[str, dict[str, str]] = {}
     for cols, rows in ((cols_a, rows_a), (cols_b, rows_b)):
         for row in rows:
@@ -339,6 +433,8 @@ def collect(rows_a, rows_b, cols_a, cols_b) -> dict[str, dict[str, str]]:
                            cell["Lead Source"] or "")
             rec = records.setdefault(key, {})
             rec["Name"] = clean_name(cell["Name"] or "")
+            if key in found_ids:
+                rec["TeleCRM ID"] = found_ids[key]
             for col in cols:
                 if col in CAPTURE_COLUMNS:
                     rec[col] = clean_value(col, cell[col] or "")
@@ -394,6 +490,7 @@ def run() -> dict:
     if not (user and password and url and secret):
         raise Stop("TELECRM_USER, TELECRM_PASS, SHEET_WEBHOOK_URL and SHEET_SECRET must all be set")
     max_pages = env_int("CAPTURE_MAX_PAGES", 15, 1, HARD_MAX_PAGES)
+    max_opens = env_int("CAPTURE_MAX_OPENS", 40, 0, HARD_MAX_OPENS)
     started = datetime.now(IST)
 
     state = call_receiver(url, secret, {"action": "watermark"})
@@ -416,7 +513,9 @@ def run() -> dict:
             cols_a = SAVED_COLUMNS + PASS_A_TICK
             set_columns(page, [], PASS_A_TICK, cols_a)
             sort_newest_first(page)
-            rows_a, pages_a, done_a = read_pass(page, cols_a, since, max_pages)
+            ids = LeadIds(lambda keys: call_receiver(url, secret, {"action": "ids", "keys": keys}).get("ids") or {},
+                          max_opens)
+            rows_a, pages_a, done_a = read_pass(page, cols_a, since, max_pages, ids)
 
             page.reload(wait_until="domcontentloaded", timeout=45000)  # back to the saved view
             pause(page, 6, 8)
@@ -431,13 +530,14 @@ def run() -> dict:
             context.close()
             browser.close()
 
-    records = collect(rows_a, rows_b, cols_a, cols_b)
+    records = collect(rows_a, rows_b, cols_a, cols_b, ids.found)
     newest = max((parse_when_iso(r.get("Last Activity On")) for r in records.values() if r.get("Last Activity On")),
                  default=None)
     rows = [{"lead_key": k, **r} for k, r in records.items()]
     # If a pass hit the page limit, keep the old watermark so the next run catches up instead of skipping leads.
     # The first run has no old watermark: it starts from what it read (older leads are not backfilled).
-    moved = bool(newest and ((done_a and done_b) or not mark or redo_hours))
+    # Leads still waiting for their ID are read again next run: keep the watermark until none are left.
+    moved = bool(newest and not ids.pending and ((done_a and done_b) or not mark or redo_hours))
     if moved and mark and newest < mark:
         moved = False  # never move the watermark backwards
     watermark = newest.isoformat() if moved else (mark.isoformat() if mark else None)
@@ -446,7 +546,11 @@ def run() -> dict:
     report.update({"pass_a": {"rows": len(rows_a), "pages": pages_a, "reached_last_run": done_a},
                    "pass_b": {"rows": len(rows_b), "pages": pages_b, "reached_last_run": done_b},
                    "leads_sent": len(rows), "added": result.get("added"), "updated": result.get("updated"),
-                   "watermark_moved": moved})
+                   "watermark_moved": moved,
+                   "lead_ids": {"already_known": ids.known, "opened": ids.opened, "new_found": len(ids.found),
+                                "waiting": ids.pending, "stopped_opening": ids.broken,
+                                "viewing_changed_last_activity": ids.side_effect,
+                                "sheet_receiver_needs_update": ids.receiver_too_old}})
     return report
 
 

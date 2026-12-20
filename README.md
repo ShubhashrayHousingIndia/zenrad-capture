@@ -8,7 +8,10 @@ Copies TeleCRM leads that changed recently into a Google Sheet, every 30 minutes
 2. Checks robots.txt, signs in to TeleCRM once, and opens the All Leads view.
 3. Reads the leads with activity since the last run in two passes, at a person's pace. Column choices and sorting last
    for that browser session only; the saved view is never changed.
-4. Sends the lead's name and 19 lead columns (status, rating, assignee, source, project, dates, call counts and
+   For a lead that is new to the Sheet, it also opens the lead (by clicking its name, as a person would), reads the
+   TeleCRM lead ID from the page address and closes it again. At most 40 leads are opened per run; IDs already in the
+   Sheet are never fetched again.
+4. Sends the lead's name, its TeleCRM ID and 19 lead columns (status, rating, assignee, source, project, dates, call counts and
    campaign) to the Sheet receiver, which adds or updates rows in the tab `Zenrad_Leads`.
 
 ## Safety
