@@ -1,0 +1,23 @@
+# Working in this repository
+
+A small public tool: `tools/telecrm_capture.py` copies changed TeleCRM leads into a Google Sheet every 30 minutes
+through GitHub Actions. Read `README.md` first. This repository is public: never add business details, IDs of other
+systems, personal data or secrets to any file, commit message or log.
+
+## Rules from the owner
+
+- Never store passwords, keys, OTPs, customer phone numbers or customer emails. Never ask the owner to paste one.
+- Never guess TeleCRM fields; look first, with the owner's yes.
+- Do not change TeleCRM, the Google Sheet receiver or the schedule without the owner's yes.
+- Keep replies short and plain.
+
+## Controls that must stay
+
+- No disguise: no fingerprint spoofing, hiding of the automation flag, User-Agent replacement, proxies or rotating
+  identities.
+- CAPTCHAs and other human checks: detect and stop. Never solve, bypass, outsource or trigger them.
+- Only next.telecrm.in, including redirects. Respect robots.txt. Keep every loop, wait and page count bounded.
+- Stop on access-denied pages, rate limits, an unexpected login page, OTP or MFA prompts, a failed login and changed
+  pages. Never retry a failed login: a stop that needs a person switches the schedule off.
+- The username, password and Sheet secret are never printed, logged or written to files.
+- Logs and run summaries show counts only, never lead details.
