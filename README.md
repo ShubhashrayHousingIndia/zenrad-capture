@@ -1,0 +1,40 @@
+# zenrad-capture
+
+Copies TeleCRM leads that changed recently into a Google Sheet, every 30 minutes, using GitHub Actions.
+
+## What a run does
+
+1. Asks the Sheet receiver when the last run was.
+2. Checks robots.txt, signs in to TeleCRM once, and opens the All Leads view.
+3. Reads the leads with activity since the last run in two passes, at a person's pace. Column choices and sorting last
+   for that browser session only; the saved view is never changed.
+4. Sends the lead's name and 19 lead columns (status, rating, assignee, source, project, dates, call counts and
+   campaign) to the Sheet receiver, which adds or updates rows in the tab `Zenrad_Leads`.
+
+## Safety
+
+- No passwords, keys, phone numbers or emails are stored. The login and the Sheet secret come from GitHub secrets.
+- Phone, email and call recordings are never read. Anything that looks like a phone number or email is removed from
+  every value, including names.
+- The run log and summary show counts only, never lead details.
+- A run stops and writes nothing on a CAPTCHA, an OTP, a failed login, access denied, a rate limit, another host or a
+  changed page. It never retries a login: it switches the schedule off until a person turns it back on.
+
+## Setup
+
+1. Google Sheet: Extensions > Apps Script (or a standalone project at script.google.com). Paste
+   `tools/sheet_receiver.gs`, set the Script Properties `SHARED_SECRET` (32+ random characters) and, for a standalone
+   project, `SHEET_ID`. Deploy as a web app: execute as Me, access Anyone.
+2. GitHub: Settings > Secrets and variables > Actions. Add `TELECRM_USER`, `TELECRM_PASS`, `SHEET_WEBHOOK_URL` (the web
+   app URL) and `SHEET_SECRET`.
+3. Actions > TeleCRM capture > Run workflow, once by hand. After that it runs on its own.
+
+## When the schedule switches itself off
+
+Check TeleCRM in a browser (for a CAPTCHA, an expired password or a changed page), fix it, then Actions > TeleCRM
+capture > Enable workflow.
+
+## Updating the receiver
+
+Paste the new `tools/sheet_receiver.gs` into Apps Script and save, then Deploy > Manage deployments > Edit > Version:
+New version > Deploy. The URL stays the same.
