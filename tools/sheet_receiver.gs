@@ -1,0 +1,127 @@
+/**
+ * Zenrad: Google Sheet receiver for the TeleCRM capture (tools/telecrm_capture.py).
+ *
+ * Paste this into the Google Sheet "marketing data" (Extensions > Apps Script), or into a new standalone project at
+ * script.google.com with the Script Property SHEET_ID set. See docs/ZENRAD.md for the setup.
+ * It writes only to the tab "Zenrad_Leads", keyed by a one-way lead key. It stores the lead's name (the owner asked for
+ * it on 20 Dec 2026) but never phone numbers or emails: it blanks any value that looks like one, and strips them from names.
+ *
+ * The shared secret lives in Project Settings > Script Properties as SHARED_SECRET (you create it; it is never in code).
+ */
+
+const TAB = 'Zenrad_Leads';
+const KEY = 'lead_key';
+const COLUMNS = ['Status', 'Rating', 'Assignee', 'Lead Source', 'Lead Type', 'Interested Project', 'Created On',
+  'Last Activity On', 'Next Follow-up On', 'Site Visit Schedule Date', 'Site Visit Done Date', 'First Call',
+  'First Successful Call', 'Calls Count', 'Connected Call Count', 'Total Call Duration', 'Facebook Campaign',
+  'Facebook Ad Set Name', 'Facebook Ad'];
+const HEADER = [KEY].concat(COLUMNS, ['captured_at', 'Name']);  // Name added 20 Dec 2026 at the owner's request
+const MAX_ROWS_PER_CALL = 2000;
+
+function doPost(e) {
+  try {
+    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    const props = PropertiesService.getScriptProperties();
+    const secret = props.getProperty('SHARED_SECRET');
+    if (!secret || secret.length < 24) return reply({ok: false, error: 'SHARED_SECRET is not set (24+ characters)'});
+    if (!sameText(String(body.secret || ''), secret)) return reply({ok: false, error: 'unauthorised'});
+
+    if (body.action === 'watermark') {
+      return reply({ok: true, watermark: props.getProperty('WATERMARK') || null});
+    }
+    if (body.action !== 'upsert') return reply({ok: false, error: 'unknown action'});
+    if (JSON.stringify(body.columns) !== JSON.stringify(COLUMNS)) return reply({ok: false, error: 'column list changed'});
+    const rows = Array.isArray(body.rows) ? body.rows : [];
+    if (rows.length > MAX_ROWS_PER_CALL) return reply({ok: false, error: 'too many rows'});
+
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const sheet = tab();
+      const last = sheet.getLastRow();
+      // Read the whole table once, change it in memory, write it back once: row-by-row writes are too slow.
+      const table = last > 1 ? sheet.getRange(2, 1, last - 1, HEADER.length).getValues() : [];
+      const where = new Map(table.map((row, i) => [row[0], i]));
+      const capturedAt = String(body.captured_at || new Date().toISOString()).slice(0, 40);
+      let added = 0, updated = 0;
+      const appends = [];
+      rows.forEach(r => {
+        const key = String(r[KEY] || '');
+        if (!/^[0-9a-f]{64}$/.test(key)) return;
+        const values = [key].concat(COLUMNS.map(c => clean(r[c])), [capturedAt, cleanName(r.Name)]);
+        if (where.has(key) && where.get(key) >= 0) {
+          const old = table[where.get(key)];
+          // A pass that did not see a column sends nothing for it: keep the value already there.
+          table[where.get(key)] = values.map((v, i) => (v === '' && r[HEADER[i]] === undefined ? old[i] : v));
+          updated++;
+        } else if (!where.has(key)) {
+          appends.push(values);
+          where.set(key, -1);
+          added++;
+        }
+      });
+      if (updated) sheet.getRange(2, 1, table.length, HEADER.length).setValues(table);
+      if (appends.length) sheet.getRange(last + 1, 1, appends.length, HEADER.length).setValues(appends);
+      if (body.watermark && /^\d{4}-\d{2}-\d{2}T/.test(String(body.watermark))) {
+        props.setProperty('WATERMARK', String(body.watermark).slice(0, 40));
+      }
+      return reply({ok: true, added: added, updated: updated});
+    } finally {
+      lock.releaseLock();
+    }
+  } catch (err) {
+    return reply({ok: false, error: 'receiver error'});
+  }
+}
+
+function doGet() {
+  return reply({ok: false, error: 'use POST'});
+}
+
+function tab() {
+  // Bound to the Sheet (Extensions > Apps Script) it uses that Sheet. As a standalone script (script.google.com),
+  // set the Script Property SHEET_ID to the Sheet's id (the long part of its address between /d/ and /edit).
+  const id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
+  const book = id ? SpreadsheetApp.openById(id) : SpreadsheetApp.getActiveSpreadsheet();
+  if (!book) throw new Error('no Sheet: set SHEET_ID');
+  let sheet = book.getSheetByName(TAB);
+  if (!sheet) {
+    sheet = book.insertSheet(TAB);
+    sheet.setFrozenRows(1);
+  }
+  if (sheet.getLastColumn() < HEADER.length || sheet.getRange(1, HEADER.length).getValue() !== HEADER[HEADER.length - 1]) {
+    sheet.getRange(1, 1, 1, HEADER.length).setValues([HEADER]).setFontWeight('bold');
+  }
+  return sheet;
+}
+
+function clean(v) {
+  if (v === undefined || v === null) return '';
+  const s = String(v).replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (s.indexOf('@') >= 0) return '';
+  const runs = s.match(/\d[\d\s\-+().]{8,}\d/g) || [];
+  if (runs.some(m => (m.match(/\d/g) || []).length >= 10)) return '';
+  if (/^[=+\-@]/.test(s)) return "'" + s;  // never let a value become a formula
+  return s;
+}
+
+// A lead's name, with anything that looks like an email or phone number taken out (never stored).
+function cleanName(v) {
+  if (v === undefined || v === null) return '';
+  let s = String(v).replace(/\S+@\S+/g, ' ');
+  s = s.replace(/\+?\d[\d\s\-().]{8,}\d/g, m => ((m.match(/\d/g) || []).length >= 10 ? ' ' : m));
+  s = s.replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (/^[=+\-@]/.test(s)) s = "'" + s;
+  return s;
+}
+
+function sameText(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function reply(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
