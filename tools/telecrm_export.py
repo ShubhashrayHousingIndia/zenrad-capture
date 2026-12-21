@@ -196,6 +196,31 @@ def save_ready_file(page, link, path: str) -> None:
     file.save_as(path)
 
 
+def notice_key(handle) -> str:
+    """A stable identity for a ready notice. A redrawn page gets new elements, so the link or its text is the identity.
+    The value can be a file address, so callers must not print it."""
+    try:
+        return handle.evaluate("""el => {
+          const a = el.closest('a[href]');
+          const href = a && a.href || '';
+          if (href && !href.startsWith('javascript:')) return 'link:' + href;
+          const box = el.closest('[role=status], [role=alert], li') || el.parentElement;
+          return 'text:' + ((box && box.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+        }""")
+    except Exception:
+        raise Stop("a download notice changed before it could be checked") from None
+
+
+def choose_new_notice(shown, before_keys):
+    new = [link for link in shown if notice_key(link) not in before_keys]
+    if len(new) < 2:
+        return new
+    csvs = [link for link in new if notice_key(link).split("?", 1)[0].lower().endswith(".csv")]
+    if len(csvs) == 1:  # one ready CSV beside another file type, such as a spreadsheet
+        return csvs
+    raise Stop("more than one new download notice appeared")
+
+
 def download(page, tmpdir: str) -> str:
     """Press Download once. TeleCRM queues the export ("Leads download in Progress ... in queue"), then shows a notice
     "Download Ready ... Download File" (seen 21 Dec 2026, after about 80 s). Wait for that new notice, within a bound,
@@ -205,10 +230,10 @@ def download(page, tmpdir: str) -> str:
     if not vis:
         raise Stop("no Download button on this export panel")
     ready = page.get_by_text(re.compile(r"^\s*Download File\s*$")).filter(visible=True)
-    # Identify the new notice by its element, not its position. Old notices may move or disappear.
     before = ready.element_handles()
     if len(before) >= 10:
         raise Stop("too many previous download notices")
+    before_keys = {notice_key(link) for link in before}
     btn.nth(vis[0]).click(timeout=10000)
     for _ in range(READY_WAIT_S // 10):
         page.wait_for_timeout(10000)
@@ -216,9 +241,7 @@ def download(page, tmpdir: str) -> str:
         shown = ready.element_handles()
         if len(shown) > 10:
             raise Stop("too many download notices")
-        new = [link for link in shown if not link.evaluate("(el, old) => old.includes(el)", before)]
-        if len(new) > 1:
-            raise Stop("more than one new download notice appeared")
+        new = choose_new_notice(shown, before_keys)
         if new:
             path = os.path.join(tmpdir, "export.csv")
             save_ready_file(page, new[0], path)

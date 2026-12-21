@@ -118,6 +118,26 @@ class ReadyNoticeTests(unittest.TestCase):
         self.fetch.assert_called_once_with(REPORT, str(self.path))
         self.assertEqual(export.read_csv(path), (["Category", "Count"], [["Example", "2"]]))
 
+    def test_redrawn_old_notice_is_not_a_second_file(self):
+        old = BUCKET + "/older.csv"
+        self.page.set_content(f"""
+            <button onclick="document.querySelector('#old').remove();
+              this.insertAdjacentHTML('afterend', '<a href=&quot;{old}&quot;>Download File</a><a href=&quot;{REPORT}&quot;>Download File</a>')">Download</button>
+            <a id="old" href="{old}">Download File</a>
+        """)
+        with patch.object(self.page, "wait_for_timeout"):
+            export.download(self.page, str(self.path.parent))
+        self.fetch.assert_called_once_with(REPORT, str(self.path))
+
+    def test_csv_is_chosen_when_another_file_type_is_also_ready(self):
+        self.page.set_content(f"""
+            <button onclick="document.querySelector('section').hidden=false">Download</button>
+            <section hidden><a href="{REPORT}">Download File</a><a href="{BUCKET}/sheet.xlsx">Download File</a></section>
+        """)
+        with patch.object(self.page, "wait_for_timeout"):
+            export.download(self.page, str(self.path.parent))
+        self.fetch.assert_called_once_with(REPORT, str(self.path))
+
     def test_ambiguous_notices_do_not_download_anything(self):
         self.page.set_content(f"""
             <button onclick="document.querySelector('section').hidden=false">Download</button>

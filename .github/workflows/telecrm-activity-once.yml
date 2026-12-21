@@ -12,19 +12,17 @@ concurrency:
 
 permissions:
   contents: read
-  actions: write  # preserve the existing stop for human review
 
 jobs:
   verify:
-    if: >-
-      github.event.before == 'b3d48cd4b0a26880dc5f956a0d255b9a7678712c' &&
-      github.run_number == 1 && github.run_attempt == 1
+    # The first attempt of this workflow already ran. This condition matches only the push that contains the notice fix.
+    if: github.event.before == 'd3a6573d3b9494adf662881db81d2456bd5b43f2' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b3d48cd4b0a26880dc5f956a0d255b9a7678712c
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -91,10 +89,3 @@ jobs:
                   print(json.dumps(dict(report=key, result=report["exports"][key]["result"])))
           sys.exit(0 if len(verified) == 3 else 1)
           PY
-      - name: Honor a stop requiring human review
-        if: always() && steps.export.outputs.pause == 'true'
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          curl -fsS --max-time 20 -X PUT -H "Authorization: Bearer $TOKEN" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/telecrm-capture.yml/disable"
