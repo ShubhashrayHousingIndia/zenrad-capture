@@ -340,6 +340,14 @@ def read_pass(page, wanted: list[str], since: datetime, max_pages: int, ids=None
     return out, max_pages, False
 
 
+AGO_RX = re.compile(r"^\s*\d+\s*[a-zA-Z]+\s+ago\s*", re.I)
+
+
+def exact_time(text: str) -> str:
+    """'4s ago 20/12/2026 15:53:30' -> '20/12/2026 15:53:30'."""
+    return " ".join(AGO_RX.sub("", text or "").split())
+
+
 class LeadIds:
     """Finds each lead's TeleCRM ID. IDs already in the Sheet are looked up there; for a new lead it opens the lead
     (as a person would, by clicking its name), reads the ID from the page address, and closes it again. Nothing is
@@ -415,9 +423,15 @@ class LeadIds:
         if LEAD_ID_RX.search(urlsplit(page.url).path) or "arrow-down" not in (page.evaluate(SORT_ICON_JS, "Last Activity On") or ""):
             self.broken = True
         if self.side_effect is None:  # does viewing a lead change its Last Activity? (checked once per run)
+            # Compare only the exact time ("20/12/2026 15:53:30"), not the "4s ago" part that moves on its own, and
+            # only when the same lead is still in that row (new activity elsewhere can shift the rows).
             try:
-                after = page.locator("tbody tr").nth(row["i"]).locator("td").nth(row["td"][last_idx]).inner_text(timeout=3000)
-                self.side_effect = " ".join(after.split()) != (before_last or "")
+                tr = page.locator("tbody tr").nth(row["i"]).locator("td")
+                same = " ".join(tr.nth(row["td"][name_idx]).inner_text(timeout=3000).split()) == \
+                    " ".join((row["cells"][name_idx] or "").split())
+                if same:
+                    after = tr.nth(row["td"][last_idx]).inner_text(timeout=3000)
+                    self.side_effect = exact_time(after) != exact_time(before_last or "")
             except Exception:
                 pass
         return m.group(1) if m else ""
