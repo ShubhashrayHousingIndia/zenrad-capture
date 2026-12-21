@@ -31,6 +31,11 @@ Copies TeleCRM leads that changed recently into a Google Sheet, every 30 minutes
 2. GitHub: Settings > Secrets and variables > Actions. Add `TELECRM_USER`, `TELECRM_PASS`, `SHEET_WEBHOOK_URL` (the web
    app URL) and `SHEET_SECRET`.
 3. Actions > TeleCRM capture > Run workflow, once by hand. After that it runs on its own.
+4. Every-30-minute timer (recommended): GitHub starts scheduled runs late, often hours apart. In Apps Script add
+   `tools/run_timer.gs` as a new script file, set the Script Property `GH_RUN_TOKEN` to a fine-grained GitHub token
+   with only this repository and only "Actions: Read and write", then run `installTimer` once. Every 30 minutes it
+   starts a run, unless one is already running or the workflow has switched itself off. It never switches it back on.
+   `removeTimer` undoes it.
 
 ## When the schedule switches itself off
 
