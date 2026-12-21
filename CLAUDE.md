@@ -19,7 +19,10 @@ systems, personal data or secrets to any file, commit message or log.
 - No disguise: no fingerprint spoofing, hiding of the automation flag, User-Agent replacement, proxies or rotating
   identities.
 - CAPTCHAs and other human checks: detect and stop. Never solve, bypass, outsource or trigger them.
-- Only next.telecrm.in, including redirects. Respect robots.txt. Keep every loop, wait and page count bounded.
+- Only next.telecrm.in, including redirects. The owner approved one exception on 22 Dec 2026: the export job alone
+  may GET ready report files over HTTPS from telecrm-reports.s3.ap-south-1.amazonaws.com. No redirects from storage,
+  no other buckets, no browser credentials and no logging download URLs. This does not extend to login or browsing.
+  Respect robots.txt. Keep every loop, wait and page count bounded.
 - Stop on access-denied pages, rate limits, an unexpected login page, OTP or MFA prompts, a failed login and changed
   pages. Never retry a failed login: a stop that needs a person switches the schedule off.
 - The username, password and Sheet secret are never printed, logged or written to files.

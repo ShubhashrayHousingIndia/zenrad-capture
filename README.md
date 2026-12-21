@@ -37,13 +37,22 @@ receiver v7 or later.
 Actions > Export Leads / Activity Report), downloads each file and writes it whole, every column as exported, to its own
 tab in a separate Google Sheet, "Zenrad TeleCRM exports", which the receiver makes on first use. A tab is replaced only
 when the whole file has arrived. The file is deleted from the runner at once; the log shows counts only, and each export
-run deletes the logs of earlier export runs. Activity exports run every night, all exports every Sunday night.
+run deletes the logs of earlier export runs. When enabled, activity exports run every night, all exports every Sunday night.
+
+Only the export job can retrieve a ready CSV from `https://telecrm-reports.s3.ap-south-1.amazonaws.com`.
+It uses the download link from TeleCRM, including links opened in a new tab, without sending browser cookies or login
+headers to storage. It does not follow redirects from storage, log signed links or accept incomplete reports. The
+storage response must have a CSV filename and a known size of at most 512 MiB. The login, lead capture and backfill
+host rules are unchanged. Updating this code does not enable the workflow or start a live export.
+
+Offline tests (Python 3.12, Playwright as in the export workflow, Chromium or Google Chrome installed):
+`python -m unittest discover -s tests -v`. These use sample CSV data and do not contact TeleCRM, storage or Sheets.
 
 ## Safety
 
-- No passwords, keys, phone numbers or emails are stored. The login and the Sheet secret come from GitHub secrets.
-- Phone, email and call recordings are never read. Anything that looks like a phone number or email is removed from
-  every value, including names.
+- The login and the Sheet secret come from GitHub secrets. Neither is logged.
+- Lead capture and backfill exclude phone, email and call recordings and filter contact details from names and values.
+  The separate full exports described above retain every column in the owner's export Sheet only.
 - The run log and summary show counts only, never lead details.
 - A run stops and writes nothing on a CAPTCHA, an OTP, a failed login, access denied, a rate limit, another host or a
   changed page. It never retries a login: it switches the schedule off until a person turns it back on.

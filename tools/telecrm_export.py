@@ -6,8 +6,7 @@ separate Google Sheet through the Sheet receiver. The owner chose to keep every 
 Sheet. Nothing from the files is written to this repository, printed or logged: the run reports counts only. The
 downloaded file lives only on the temporary runner and is deleted before the run ends.
 
-Same controls as the capture: one sign-in, never retried; stops on CAPTCHA, OTP, access denied, rate limits, other
-hosts and changed pages; robots.txt; bounded waits.
+Same controls as the capture, with one download-only exception: the approved TeleCRM reports bucket.
 """
 from __future__ import annotations
 
@@ -19,10 +18,11 @@ import re
 import sys
 import tempfile
 from datetime import datetime
-from urllib.parse import urlsplit
+from http.client import HTTPException, HTTPSConnection
+from urllib.parse import unquote, urljoin, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from telecrm_capture import (ALLOWED_HOSTS, IST, TRANSIENT, Stop, call_receiver, check_page, check_robots,  # noqa: E402
+from telecrm_capture import (IST, ORIGIN, TRANSIENT, Stop, call_receiver, check_page, check_robots,  # noqa: E402
                              open_leads, pause, sign_in_once)
 
 # (menu item, saved setup name in TeleCRM, tab in the export Sheet)
@@ -38,6 +38,63 @@ MAX_ROWS = 400_000         # refuse anything larger than this per file
 DOWNLOAD_WAIT_MS = 180_000  # once "Download File" is clicked
 READY_WAIT_S = 900          # TeleCRM queues the export; wait up to 15 minutes for "Download Ready"
 MAX_CELL = 49_000          # Google Sheets allows 50,000 characters per cell
+REPORT_HOST = "telecrm-reports.s3.ap-south-1.amazonaws.com"
+MAX_REPORT_BYTES = 512 * 1024 * 1024
+UNEXPECTED_SOURCE = "the export download used an unapproved address"
+NOT_CSV = "the export is not a CSV file"
+
+
+def download_host(url: str) -> str:
+    """Only the two exact HTTPS authorities, never credentials, other ports or bucket lookalikes."""
+    if "\\" in url or re.search(r"[\x00-\x20\x7f]", url):
+        raise Stop(UNEXPECTED_SOURCE)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise Stop(UNEXPECTED_SOURCE) from None
+    if parts.scheme == "https":
+        for host in (urlsplit(ORIGIN).hostname, REPORT_HOST):
+            if parts.netloc.lower() in (host, host + ":443"):
+                return host
+    raise Stop(UNEXPECTED_SOURCE)
+
+
+def fetch_report(url: str, path: str) -> None:
+    """Use the link exactly once. No browser cookies, login headers, referrer or redirects."""
+    if download_host(url) != REPORT_HOST:
+        raise Stop(UNEXPECTED_SOURCE)
+    parts = urlsplit(url)
+    if not parts.path.strip("/"):
+        raise Stop(UNEXPECTED_SOURCE)
+    target = parts.path + ("?" + parts.query if parts.query else "")
+    conn = HTTPSConnection(REPORT_HOST, timeout=DOWNLOAD_WAIT_MS // 1000)
+    try:
+        conn.request("GET", target)
+        with conn.getresponse() as response:
+            if response.status != 200:
+                raise Stop("the reports server refused the download (HTTP %d)" % response.status)
+            name = response.headers.get_filename() or unquote(parts.path)
+            mime = response.headers.get_content_type()
+            if not name.lower().endswith(".csv") or mime in (
+                "text/html", "text/xml", "application/xml", "application/json"
+            ):
+                raise Stop(NOT_CSV)
+            size = response.getheader("Content-Length")
+            if not size or not size.isdecimal() or not 0 < int(size) <= MAX_REPORT_BYTES:
+                raise Stop("the report size is missing or outside the file limit")
+            remaining = int(size)
+            with open(path, "wb") as out:
+                while remaining:
+                    chunk = response.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise Stop("the report download was incomplete")
+                    out.write(chunk)
+                    remaining -= len(chunk)
+    except (OSError, HTTPException, ValueError):
+        # Network exceptions can include the signed URL. Never put it in a run log.
+        raise Stop("could not download the report file") from None
+    finally:
+        conn.close()
 
 
 def click_actions_item(page, item: str) -> None:
@@ -67,19 +124,83 @@ def open_setup(page, setup: str) -> None:
     check_page(page)
 
 
+def save_ready_file(page, link, path: str) -> None:
+    """A ready notice can link directly to a file, open a new tab, or start a browser download."""
+    href = link.evaluate("el => el.closest('a[href]')?.href")
+    if href and href.startswith(("https:", "http:")) and download_host(href) == REPORT_HOST:
+        fetch_report(href, path)
+        return
+
+    # A button can reveal the URL only on click. Intercept the first request even in a popup:
+    # don't navigate to storage, send browser credentials, or depend on a download event from it.
+    reports, downloads, errors = [], [], []
+
+    def intercept(route):
+        request = route.request
+        url = request.url
+        try:
+            if download_host(url) != REPORT_HOST:
+                # Playwright does not route subsequent hops. Inspect a redirect before following it.
+                response = route.fetch(max_redirects=0, timeout=DOWNLOAD_WAIT_MS)
+                try:
+                    if response.status in (401, 403, 429):
+                        raise Stop("access denied or rate limit during export")
+                    if response.status not in (301, 302, 303, 307, 308):
+                        route.fulfill(response=response)
+                        return
+                    url = urljoin(url, response.headers.get("location", ""))
+                    if download_host(url) != REPORT_HOST:
+                        raise Stop(UNEXPECTED_SOURCE)
+                finally:
+                    response.dispose()
+            if request.method != "GET" or reports or request.resource_type not in ("document", "fetch", "xhr", "other"):
+                raise Stop("unexpected report request")
+            reports.append(url)
+            route.fulfill(status=204)
+        except Exception as exc:
+            errors.append(exc if isinstance(exc, Stop) else Stop("could not verify the export request"))
+            route.abort()
+
+    on_download = downloads.append
+    page.on("download", on_download)
+    page.context.route("**/*", intercept)
+    try:
+        link.click(timeout=10000, no_wait_after=True)
+        for _ in range(DOWNLOAD_WAIT_MS // 250):
+            if reports or downloads or errors:
+                break
+            page.wait_for_timeout(250)
+    finally:
+        page.context.unroute("**/*", intercept)
+        page.remove_listener("download", on_download)
+    if errors:
+        raise errors[0]
+    check_page(page)
+    if reports:
+        fetch_report(reports[0], path)
+        return
+    if not downloads:
+        raise Stop("no file arrived after clicking Download File")
+    file = downloads[0]
+    try:
+        if not file.url.startswith(("blob:" + ORIGIN + "/", "data:")):
+            download_host(file.url)
+        if not file.suggested_filename.lower().endswith(".csv"):
+            raise Stop(NOT_CSV)
+    except Stop:
+        file.cancel()
+        raise
+    file.save_as(path)
+
+
 def download(page, tmpdir: str) -> str:
     """Press Download once. TeleCRM queues the export ("Leads download in Progress ... in queue"), then shows a notice
     "Download Ready ... Download File" (seen 21 Dec 2026, after about 80 s). Wait for that new notice, within a bound,
-    click its "Download File" link and save the file to the runner's temporary folder. Only same-site or in-page files."""
+    then save its CSV to the runner's temporary folder."""
     btn = page.get_by_role("button", name=re.compile(r"^\s*download\s*$", re.I))
     vis = [i for i in range(min(btn.count(), 5)) if btn.nth(i).is_visible()]
     if not vis:
-        # report what the panel offers instead (button labels only), so the next step can be looked at with a yes
-        labels = page.evaluate("""() => [...new Set([...document.querySelectorAll('button, [role=button]')]
-            .filter(e => e.getClientRects().length && !e.closest('table'))
-            .map(e => (e.innerText || e.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 30))
-            .filter(x => x && !/\\d{3}/.test(x)))].slice(-12)""")
-        raise Stop("no Download button on this export panel (buttons: %s)" % ", ".join(labels))
+        raise Stop("no Download button on this export panel")
     ready = page.get_by_text(re.compile(r"^\s*Download File\s*$"))
     before = sum(1 for i in range(min(ready.count(), 10)) if ready.nth(i).is_visible())
     btn.nth(vis[0]).click(timeout=10000)
@@ -93,19 +214,8 @@ def download(page, tmpdir: str) -> str:
             break
     if link is None:
         raise Stop("the export was not ready within %d minutes" % (READY_WAIT_S // 60))
-    with page.expect_download(timeout=DOWNLOAD_WAIT_MS) as info:
-        link.click(timeout=10000)
-    d = info.value
-    host = urlsplit(d.url).hostname
-    if urlsplit(d.url).scheme not in ("blob", "data") and host not in ALLOWED_HOSTS:
-        d.cancel()
-        raise Stop("the download came from another host (%s); nothing was read" % (host or "?"))
-    name = d.suggested_filename or "export"
-    if not name.lower().endswith(".csv"):
-        d.cancel()
-        raise Stop("the export is not a CSV file (%s); nothing was read" % name.rsplit(".", 1)[-1][:8])
     path = os.path.join(tmpdir, "export.csv")
-    d.save_as(path)
+    save_ready_file(page, link, path)
     return path
 
 
@@ -144,7 +254,8 @@ def run(which: list[str]) -> dict:
     report: dict = {"exports": {}}
     with tempfile.TemporaryDirectory() as tmpdir, sync_playwright() as pw:
         browser = pw.chromium.launch(headless=os.environ.get("CAPTURE_HEADLESS", "1") == "1")
-        context = browser.new_context(viewport={"width": 1600, "height": 900}, accept_downloads=True)
+        context = browser.new_context(viewport={"width": 1600, "height": 900}, accept_downloads=True,
+                                      service_workers="block")
         page = context.new_page()
         try:
             sign_in_once(page, user, password)
