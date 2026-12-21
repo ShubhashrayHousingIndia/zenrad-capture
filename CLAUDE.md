@@ -9,7 +9,9 @@ systems, personal data or secrets to any file, commit message or log.
 - Never store passwords, keys, OTPs, customer phone numbers or customer emails. Never ask the owner to paste one.
   One exception, chosen by the owner on 21 Dec 2026: `tools/telecrm_export.py` copies the owner's saved TeleCRM exports
   whole, every column (CRM Note included), into the owner's own Google Sheet. That data never goes into this
-  repository, a commit, a log or a run summary.
+  repository, a commit, a log or a run summary. On 22 Dec 2026 the owner chose to save the complete exports as zip files
+  in their own Google Drive and to keep only the last 90 days in the Sheet: never drop rows from a tab before the
+  complete file is saved and checked.
 - Never guess TeleCRM fields; look first, with the owner's yes.
 - Do not change TeleCRM, the Google Sheet receiver or the schedule without the owner's yes.
 - Keep replies short and plain.
