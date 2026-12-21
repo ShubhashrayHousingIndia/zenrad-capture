@@ -32,6 +32,14 @@ EXPORTS = {
     "calls_cdesk": ("Activity Report", "Zenrad calls CDesk", "Calls CallerDesk export"),
     "notes": ("Activity Report", "Zenrad user notes", "User notes export"),
 }
+# TeleCRM names every activity file just "Report download-<date time>", so check the columns before a file may replace a tab.
+MUST_HAVE = {
+    "leads": {"Lead id", "Name", "Created On", "Status"},
+    "calls_sim": {"Lead id", "Call Start Time", "Caller name"},
+    "calls_cdesk": {"Lead id", "Caller", "Call Type", "Action Created At"},
+    "notes": {"Lead id", "User Note"},
+}
+NOTICE_WORD = {"Export Leads": "Leads", "Activity Report": "Report"}  # "Your Leads download (...) is ready for download"
 GROUPS = {"all": list(EXPORTS), "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
 CHUNK_ROWS = 2000          # rows per call to the Sheet receiver
 MAX_ROWS = 400_000         # refuse anything larger than this per file
@@ -43,6 +51,17 @@ IN_PAGE_FILES = ("blob:" + ORIGIN + "/", "data:")
 MAX_REPORT_BYTES = 512 * 1024 * 1024
 UNEXPECTED_SOURCE = "the export download used an unapproved address"
 NOT_CSV = "the export is not a CSV file"
+# Stops about the export panel, the report file or the copy into the export Sheet. They switch the export job off until a
+# person looks, but not the 30-minute capture, which checks the page and the receiver itself at the start of every run.
+# Any other stop (sign-in, CAPTCHA, OTP, access denied, rate limit, another host, robots.txt) switches both off.
+EXPORT_ONLY = ("no Download button", "too many ", "more than one new download notice", "a download notice ", "the export ", "the saved export setup",
+               "no file arrived", "unexpected report request", "could not verify the export request",
+               "the reports server refused", "the report ", "could not download the report file", "the Sheet receiver refused")
+REPORT: dict = {"exports": {}}  # counts so far, reported even when a later export stops the run
+
+
+def stops_capture(reason: str) -> bool:
+    return not (reason.startswith(EXPORT_ONLY) or "(page changed)" in reason)
 
 
 def download_host(url: str) -> str:
@@ -196,32 +215,51 @@ def save_ready_file(page, link, path: str) -> None:
     file.save_as(path)
 
 
+# The notice around one "Download File" button: climb until the text is a sentence, never into another notice.
+NOTICE_TEXT_JS = """el => {
+  const text = n => (n.innerText || '').replace(/\\s+/g, ' ').trim();
+  let n = el;
+  while (n.parentElement && text(n).length < 45 && (text(n.parentElement).match(/Download File/g) || []).length < 2) n = n.parentElement;
+  return text(n);
+}"""
+IN_FRONT_JS = """el => {
+  const r = el.getBoundingClientRect(), top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+  return !!top && (el.contains(top) || top.contains(el) && !!top.closest('button, a'));
+}"""
+
+
 def notice_key(handle) -> str:
     """A stable identity for a ready notice. A redrawn page gets new elements, so the link or its text is the identity.
     The value can be a file address, so callers must not print it."""
     try:
-        return handle.evaluate("""el => {
-          const a = el.closest('a[href]');
-          const href = a && a.href || '';
-          if (href && !href.startsWith('javascript:')) return 'link:' + href;
-          const box = el.closest('[role=status], [role=alert], li') || el.parentElement;
-          return 'text:' + ((box && box.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
-        }""")
+        href = handle.evaluate("el => el.closest('a[href]')?.href || ''")
+        return "link:" + href if href and not href.startswith("javascript:") else "text:" + handle.evaluate(NOTICE_TEXT_JS)
     except Exception:
         raise Stop("a download notice changed before it could be checked") from None
 
 
-def choose_new_notice(shown, before_keys):
-    new = [link for link in shown if notice_key(link) not in before_keys]
-    if len(new) < 2:
-        return new
-    csvs = [link for link in new if notice_key(link).split("?", 1)[0].lower().endswith(".csv")]
-    if len(csvs) == 1:  # one ready CSV beside another file type, such as a spreadsheet
-        return csvs
-    raise Stop("more than one new download notice appeared")
+def choose_new_notice(shown, before_keys, word: str):
+    """The button of the one new notice, or None. TeleCRM can show a notice several times, stacked on the same spot (seen
+    22 Dec 2026: three copies for one calls report): copies share a key and count as one, and the copy in front is used."""
+    new: dict = {}
+    for link in shown:
+        key = notice_key(link)
+        if key not in before_keys:
+            new.setdefault(key, []).append(link)
+    if not new:
+        return None
+    if len(new) > 1:  # one ready CSV beside another file type, such as a spreadsheet, is still clear
+        csvs = [key for key in new if key.startswith("link:") and key.split("?", 1)[0].lower().endswith(".csv")]
+        if len(csvs) != 1:
+            raise Stop("more than one new download notice appeared")
+        new = {csvs[0]: new[csvs[0]]}
+    copies = next(iter(new.values()))
+    if "Your %s download (" % word not in copies[0].evaluate(NOTICE_TEXT_JS):
+        raise Stop("the export notice does not name a %s download" % word)
+    return next((link for link in copies if link.evaluate(IN_FRONT_JS)), copies[-1])
 
 
-def download(page, tmpdir: str) -> str:
+def download(page, tmpdir: str, word: str) -> str:
     """Press Download once. TeleCRM queues the export ("Leads download in Progress ... in queue"), then shows a notice
     "Download Ready ... Download File" (seen 21 Dec 2026, after about 80 s). Wait for that new notice, within a bound,
     then save its CSV to the runner's temporary folder."""
@@ -241,10 +279,10 @@ def download(page, tmpdir: str) -> str:
         shown = ready.element_handles()
         if len(shown) > 10:
             raise Stop("too many download notices")
-        new = choose_new_notice(shown, before_keys)
+        new = choose_new_notice(shown, before_keys, word)
         if new:
             path = os.path.join(tmpdir, "export.csv")
-            save_ready_file(page, new[0], path)
+            save_ready_file(page, new, path)
             return path
     raise Stop("the export was not ready within %d minutes" % (READY_WAIT_S // 60))
 
@@ -281,7 +319,7 @@ def run(which: list[str]) -> dict:
     if not (user and password and url and secret):
         raise Stop("TELECRM_USER, TELECRM_PASS, SHEET_WEBHOOK_URL and SHEET_SECRET must all be set")
     check_robots()
-    report: dict = {"exports": {}}
+    report = REPORT
     with tempfile.TemporaryDirectory() as tmpdir, sync_playwright() as pw:
         browser = pw.chromium.launch(headless=os.environ.get("CAPTURE_HEADLESS", "1") == "1")
         context = browser.new_context(viewport={"width": 1600, "height": 900}, accept_downloads=True,
@@ -296,7 +334,7 @@ def run(which: list[str]) -> dict:
                 try:
                     click_actions_item(page, item)
                     open_setup(page, setup)
-                    path = download(page, tmpdir)
+                    path = download(page, tmpdir, NOTICE_WORD[item])
                 except Stop as e:
                     if str(e).startswith(("no Download button", "the saved export setup", "the export is not", "the export was not ready")):
                         report["exports"][key] = {"result": "skipped: " + str(e)}  # look at it with the owner's yes
@@ -307,6 +345,8 @@ def run(which: list[str]) -> dict:
                     header, body = read_csv(path)
                 finally:
                     os.remove(path)  # the file never outlives this step
+                if not MUST_HAVE[key] <= set(header):
+                    raise Stop("the export file does not have the columns of '%s'; its tab was not touched" % tab)
                 exported_at = datetime.now(IST).isoformat(timespec="seconds")
                 res = send(url, secret, tab, header, body, exported_at)
                 report["exports"][key] = {"result": "copied", "rows": len(body), "columns": len(header),
@@ -325,16 +365,21 @@ def main() -> int:
     secrets = [os.environ.get(k) for k in ("TELECRM_USER", "TELECRM_PASS", "SHEET_SECRET", "SHEET_WEBHOOK_URL")]
     try:
         report, code = {"result": "done", **run(which)}, 0
+        if any(r["result"] != "copied" for r in report["exports"].values()):  # a skipped export must not look like success
+            report["result"], code = "incomplete", 1
     except Stop as e:
-        report, code = {"result": "stopped", "reason": str(e)}, 1
+        report, code = {"result": "stopped", "reason": str(e), **REPORT}, 1
         if not str(e).startswith(TRANSIENT):
-            report["schedule_switched_off"] = True
+            report["export_switched_off"] = True
+            report["capture_switched_off"] = stops_capture(str(e))
             out = os.environ.get("GITHUB_OUTPUT")
             if out:
                 with open(out, "a", encoding="utf-8") as fh:
                     fh.write("pause=true\n")
+                    if report["capture_switched_off"]:
+                        fh.write("pause_capture=true\n")
     except Exception as e:  # Playwright messages can quote page content, so keep only the error type
-        report, code = {"result": "error", "type": type(e).__name__}, 1
+        report, code = {"result": "error", "type": type(e).__name__, **REPORT}, 1
     text = json.dumps(report, indent=2)
     for s in secrets:
         if s and len(s) >= 3:

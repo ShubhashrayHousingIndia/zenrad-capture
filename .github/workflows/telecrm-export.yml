@@ -16,7 +16,7 @@ on:
 
 permissions:
   contents: read
-  actions: write   # to delete earlier export logs and to switch the capture off after a stop that needs a person
+  actions: write   # to delete earlier export logs and to switch jobs off after a stop that needs a person
 
 concurrency:
   group: telecrm-capture
@@ -62,11 +62,17 @@ jobs:
           SHEET_SECRET: ${{ secrets.SHEET_SECRET }}
           EXPORT_WHICH: ${{ github.event.inputs.which || (github.event.schedule == '17 18 * * 0' && 'all') || 'activity' }}
         run: python tools/telecrm_export.py
-      - name: Switch the schedule off after a stop that needs a person
+      - name: Switch the export off after a stop that needs a person
         if: always() && steps.capture.outputs.pause == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh workflow disable "TeleCRM capture" -R "${{ github.repository }}"
           gh workflow disable "TeleCRM export" -R "${{ github.repository }}"
-          echo "The schedules are now off. Check TeleCRM, then re-enable TeleCRM capture and TeleCRM export in Actions." >> "$GITHUB_STEP_SUMMARY"
+          echo "The export is now off. Read the reason, then re-enable TeleCRM export in Actions." >> "$GITHUB_STEP_SUMMARY"
+      - name: Switch the capture off too after a sign-in, CAPTCHA, access or rate-limit stop
+        if: always() && steps.capture.outputs.pause_capture == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow disable "TeleCRM capture" -R "${{ github.repository }}"
+          echo "The capture is now off too. Check TeleCRM, then re-enable TeleCRM capture in Actions." >> "$GITHUB_STEP_SUMMARY"

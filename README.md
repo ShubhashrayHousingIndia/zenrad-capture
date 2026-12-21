@@ -42,11 +42,16 @@ run deletes the logs of earlier export runs. When enabled, activity exports run 
 Only the export job can retrieve a ready CSV from `https://telecrm-reports.s3.ap-south-1.amazonaws.com`.
 It uses the download link from TeleCRM, including links opened in a new tab, without sending browser cookies or login
 headers to storage. It does not follow redirects from storage, log signed links or accept incomplete reports. The
-storage response must have a CSV filename and a known size of at most 512 MiB. The login, lead capture and backfill
+storage response must have a CSV filename and a known size of at most 512 MiB. TeleCRM can show one ready notice several
+times, stacked; exact copies count as one, and notices that say different things stop the export. Each file must have
+the columns of its own export before it may replace a tab. The login, lead capture and backfill
 host rules are unchanged. Updating this code does not enable the workflow or start a live export.
 
 Offline tests (Python 3.12, Playwright as in the export workflow, Chromium or Google Chrome installed):
 `python -m unittest discover -s tests -v`. These use sample CSV data and do not contact TeleCRM, storage or Sheets.
+
+An export problem (the panel, the file or the export Sheet) switches off the export job only. A sign-in, CAPTCHA, OTP,
+access-denied or rate-limit stop during an export switches off the 30-minute capture as well.
 
 ## Safety
 

@@ -1,8 +1,10 @@
 """Offline checks only: synthetic reports, no TeleCRM login, network download or Sheet writes."""
 import io
+import json
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from http.client import HTTPResponse
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -14,6 +16,7 @@ from telecrm_capture import ALLOWED_HOSTS, ORIGIN, Stop
 BUCKET = "https://" + export.REPORT_HOST
 REPORT = BUCKET + "/folder/test%20file.csv?part=one%2Btwo&part=three"
 CSV = b"Category,Count\r\nExample,2\r\n"
+NOTICE = "Your Leads download (Leads download-22-12-2026 %s) is ready for download"
 
 
 def response(status=200, mime="text/csv", size=len(CSV), extra=""):
@@ -82,6 +85,61 @@ class ReportTests(unittest.TestCase):
             export.fetch_report(REPORT, self.path)
 
 
+class StopScopeTests(unittest.TestCase):
+    """An export problem switches off the export only; sign-in and access problems switch off the capture as well."""
+
+    def outcome(self, **run):
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "output"
+        out.touch()
+        printed = io.StringIO()
+        with patch.dict("os.environ", {"GITHUB_OUTPUT": str(out), "EXPORT_WHICH": "leads"}), \
+                patch.object(export, "run", **run), patch.dict(export.REPORT, {"exports": {}}, clear=True), \
+                redirect_stdout(printed):
+            code = export.main()
+        return code, out.read_text().split(), json.loads(printed.getvalue())
+
+    def test_export_problems_leave_the_capture_on(self):
+        for reason in (export.UNEXPECTED_SOURCE, export.NOT_CSV, "more than one new download notice appeared",
+                       "the reports server refused the download (HTTP 403)", "no file arrived after clicking Download File",
+                       "the Actions button was not found (page changed)", "the Sheet receiver refused the request: bad rows"):
+            with self.subTest(reason=reason):
+                code, flags, report = self.outcome(side_effect=Stop(reason))
+                self.assertEqual((code, flags, report["capture_switched_off"]), (1, ["pause=true"], False))
+
+    def test_account_problems_switch_both_off(self):
+        for reason in ("CAPTCHA or human check appeared; a person must deal with it in the browser", "login page appeared",
+                       "login failed or needs another step (not retried)", "verification code requested",
+                       "access denied or rate limit", "access denied or rate limit during export", "left the allowed host",
+                       "robots.txt is blocked", "a stop nobody has classified yet"):
+            with self.subTest(reason=reason):
+                _, flags, report = self.outcome(side_effect=Stop(reason))
+                self.assertEqual((flags, report["capture_switched_off"]), (["pause=true", "pause_capture=true"], True))
+
+    def test_passing_problems_switch_nothing_off(self):
+        self.assertEqual(self.outcome(side_effect=Stop("could not reach the Sheet receiver (URLError)"))[:2], (1, []))
+
+    def test_a_skipped_export_is_not_reported_as_success(self):
+        code, flags, report = self.outcome(return_value={"exports": {"leads": {"result": "skipped: not ready"}}})
+        self.assertEqual((code, flags, report["result"]), (1, [], "incomplete"))
+        code, _, report = self.outcome(return_value={"exports": {"leads": {"result": "copied", "rows": 1}}})
+        self.assertEqual((code, report["result"]), (0, "done"))
+
+
+class WrongFileTests(unittest.TestCase):
+    """A file with another export's columns must never reach the Sheet."""
+
+    HEADERS = {
+        "leads": ["Status", "Name", "Created On", "Lead id"],
+        "calls_sim": ["Call Start Time", "Call Type", "Duration(in sec)", "Feedback", "Caller name", "Lead id"],
+        "calls_cdesk": ["Caller", "Call Type", "Duration(in sec)", "Feedback", "Action Created At", "Lead id"],
+        "notes": ["User Note", "Action Created By name", "Action Created At", "Lead id"],
+    }
+
+    def test_each_header_fits_only_its_own_export(self):
+        for key, must in export.MUST_HAVE.items():
+            self.assertEqual([k for k, header in self.HEADERS.items() if must <= set(header)], [key])
+
+
 class ReadyNoticeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -110,11 +168,11 @@ class ReadyNoticeTests(unittest.TestCase):
     def test_new_notice_above_existing_link(self):
         self.page.set_content(f"""
             <button onclick="document.querySelector('section').hidden=false">Download</button>
-            <section hidden><a href="{REPORT}">Download File</a></section>
-            <a href="{BUCKET}/older.csv">Download File</a>
+            <section hidden><p>{NOTICE % "03:31"}</p><a href="{REPORT}">Download File</a></section>
+            <section><p>{NOTICE % "03:25"}</p><a href="{BUCKET}/older.csv">Download File</a></section>
         """)
         with patch.object(self.page, "wait_for_timeout"):
-            path = export.download(self.page, str(self.path.parent))
+            path = export.download(self.page, str(self.path.parent), "Leads")
         self.fetch.assert_called_once_with(REPORT, str(self.path))
         self.assertEqual(export.read_csv(path), (["Category", "Count"], [["Example", "2"]]))
 
@@ -122,20 +180,21 @@ class ReadyNoticeTests(unittest.TestCase):
         old = BUCKET + "/older.csv"
         self.page.set_content(f"""
             <button onclick="document.querySelector('#old').remove();
-              this.insertAdjacentHTML('afterend', '<a href=&quot;{old}&quot;>Download File</a><a href=&quot;{REPORT}&quot;>Download File</a>')">Download</button>
+              this.insertAdjacentHTML('afterend', '<div><p>{NOTICE % "03:25"}</p><a href=&quot;{old}&quot;>Download File</a></div><div><p>{NOTICE % "03:31"}</p><a href=&quot;{REPORT}&quot;>Download File</a></div>')">Download</button>
             <a id="old" href="{old}">Download File</a>
         """)
         with patch.object(self.page, "wait_for_timeout"):
-            export.download(self.page, str(self.path.parent))
+            export.download(self.page, str(self.path.parent), "Leads")
         self.fetch.assert_called_once_with(REPORT, str(self.path))
 
     def test_csv_is_chosen_when_another_file_type_is_also_ready(self):
         self.page.set_content(f"""
             <button onclick="document.querySelector('section').hidden=false">Download</button>
-            <section hidden><a href="{REPORT}">Download File</a><a href="{BUCKET}/sheet.xlsx">Download File</a></section>
+            <section hidden><div><p>{NOTICE % "03:31"}</p><a href="{REPORT}">Download File</a></div>
+            <div><p>{NOTICE % "03:31"}</p><a href="{BUCKET}/sheet.xlsx">Download File</a></div></section>
         """)
         with patch.object(self.page, "wait_for_timeout"):
-            export.download(self.page, str(self.path.parent))
+            export.download(self.page, str(self.path.parent), "Leads")
         self.fetch.assert_called_once_with(REPORT, str(self.path))
 
     def test_ambiguous_notices_do_not_download_anything(self):
@@ -144,7 +203,33 @@ class ReadyNoticeTests(unittest.TestCase):
             <section hidden><a href="{REPORT}">Download File</a><a href="{BUCKET}/other.csv">Download File</a></section>
         """)
         with patch.object(self.page, "wait_for_timeout"), self.assertRaisesRegex(Stop, "more than one"):
-            export.download(self.page, str(self.path.parent))
+            export.download(self.page, str(self.path.parent), "Leads")
+        self.fetch.assert_not_called()
+
+    def stacked(self, *notices):
+        """Ready notices drawn on the same spot, as TeleCRM does; the last one is in front."""
+        cards = "".join(f'''<div style="position:fixed;left:20px;bottom:20px;background:#fff"><p>{text}</p>
+            <button onclick="window.open('{url}')"><span>Download File</span></button></div>''' for text, url in notices)
+        self.page.set_content(f"""<button onclick="document.querySelector('section').hidden=false">Download</button>
+            <section hidden>{cards}</section>""")
+        wait = self.page.wait_for_timeout
+        with patch.object(self.page, "wait_for_timeout", side_effect=lambda ms: wait(min(ms, 100))):
+            return export.download(self.page, str(self.path.parent), "Report")
+
+    def test_copies_of_one_notice_download_once(self):
+        text = (NOTICE % "03:31").replace("Leads", "Report")
+        self.stacked((text, REPORT), (text, REPORT), (text, REPORT))
+        self.fetch.assert_called_once_with(REPORT, str(self.path))
+
+    def test_stacked_notices_for_different_files_stop(self):
+        text = (NOTICE % "03:31").replace("Leads", "Report")
+        with self.assertRaisesRegex(Stop, "more than one"):
+            self.stacked((text, REPORT), (text.replace("03:31", "03:32"), BUCKET + "/other.csv"))
+        self.fetch.assert_not_called()
+
+    def test_notice_for_another_kind_of_export_stops(self):
+        with self.assertRaisesRegex(Stop, "does not name a Report"):
+            self.stacked((NOTICE % "03:31", REPORT))
         self.fetch.assert_not_called()
 
     def test_direct_link(self):
