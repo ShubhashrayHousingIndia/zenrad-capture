@@ -616,10 +616,17 @@ def run() -> dict:
                           max_opens, started - NEW_LEAD_WINDOW)
             rows_a, pages_a, done_a = read_pass(page, cols_a, since, max_pages, ids)
 
+            if LEAD_ID_RX.search(urlsplit(page.url).path):  # never reload while a lead is open
+                page.go_back(timeout=20000)
+                pause(page, 2, 3)
             page.reload(wait_until="domcontentloaded", timeout=45000)  # back to the saved view
             pause(page, 6, 8)
             check_page(page)
-            if [header_base(h) for h in page.evaluate(HEADERS_JS)] != SAVED_COLUMNS:
+            for _ in range(10):  # a slow reload can draw the columns late: wait up to ~20 s more, then decide
+                if [header_base(h) for h in page.evaluate(HEADERS_JS)] == SAVED_COLUMNS:
+                    break
+                page.wait_for_timeout(2000)
+            else:
                 raise Stop("the view did not go back to its saved columns after reload")
             cols_b = [c for c in SAVED_COLUMNS if c not in PASS_B_UNTICK] + PASS_B_TICK
             set_columns(page, PASS_B_UNTICK, PASS_B_TICK, cols_b)
