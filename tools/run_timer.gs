@@ -17,12 +17,16 @@
  *     changed page), the workflow is disabled and this timer only skips until a person re-enables it.
  *   - It skips when a run is already queued or running, so runs never pile up.
  *   - The token is never logged or shown in an error message.
+ *
+ * Nightly sweep (added 21 Dec 2026): the first run after 02:00 India time each night re-reads the past 24 hours
+ * (since_hours=24, max_pages=40) as a safety net. Every other run reads only what changed since the last run.
  */
 
 var GH_REPO = 'ShubhashrayHousingIndia/zenrad-capture';
 var GH_WORKFLOW = 'telecrm-capture.yml';
 var GH_REF = 'main';
 var TIMER_MINUTES = 30;
+var SWEEP_HOUR_IST = 2;  // 02:00-02:59 India time
 
 function installTimer() {
   removeTimer();
@@ -58,9 +62,17 @@ function startCapture() {
     return;
   }
 
-  var res = gh_(token, 'post', base + '/dispatches', { ref: GH_REF });
+  var props = PropertiesService.getScriptProperties();
+  var today = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
+  var hour = Number(Utilities.formatDate(new Date(), 'Asia/Kolkata', 'H'));
+  var sweep = hour === SWEEP_HOUR_IST && props.getProperty('LAST_SWEEP') !== today;
+  var payload = { ref: GH_REF };
+  if (sweep) payload.inputs = { since_hours: '24', max_pages: '40' };
+
+  var res = gh_(token, 'post', base + '/dispatches', payload);
   if (res.code !== 204) throw new Error('GitHub answered ' + res.code + ' when starting the run.');
-  Logger.log('Capture run started.');
+  if (sweep) props.setProperty('LAST_SWEEP', today);
+  Logger.log(sweep ? 'Nightly 24-hour sweep started.' : 'Capture run started.');
 }
 
 function gh_(token, method, url, payload) {

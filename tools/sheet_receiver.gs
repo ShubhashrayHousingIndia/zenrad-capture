@@ -11,6 +11,10 @@
  * v5 (21 Dec 2026): call activity. When a lead's Calls Count, Connected Call Count or Total Call Duration goes up
  * between two runs, one row is added to the tab "Zenrad_CallActivity" with what was added and the time window
  * (previous capture to this capture). This feeds live call-count and talk-time charts without opening any lead.
+ *
+ * v6 (21 Dec 2026): status log. When a lead already in the Sheet shows a different Status, Assignee, Rating,
+ * Interested Project, Next Follow-up On, Site Visit Schedule Date or Site Visit Done Date, one row per changed field is
+ * added to the tab "Zenrad_StatusLog": the window, the lead, the field, the old value and the new value.
  */
 
 const TAB = 'Zenrad_Leads';
@@ -25,6 +29,11 @@ const CALL_TAB = 'Zenrad_CallActivity';
 const CALL_HEADER = ['window_from', 'window_to', 'lead_key', 'TeleCRM ID', 'Name', 'Assignee', 'Status',
   'calls_added', 'connected_added', 'talk_seconds_added', 'calls_total', 'connected_total', 'talk_seconds_total',
   'first_seen'];
+const LOG_TAB = 'Zenrad_StatusLog';
+const LOG_HEADER = ['window_from', 'window_to', 'lead_key', 'TeleCRM ID', 'Name', 'Assignee', 'field', 'old_value',
+  'new_value'];
+const LOGGED_FIELDS = ['Status', 'Assignee', 'Rating', 'Interested Project', 'Next Follow-up On',
+  'Site Visit Schedule Date', 'Site Visit Done Date'];
 
 function doPost(e) {
   try {
@@ -68,6 +77,7 @@ function doPost(e) {
       let added = 0, updated = 0;
       const appends = [];
       const activity = [];
+      const changes = [];
       rows.forEach(r => {
         const key = String(r[KEY] || '');
         if (!/^[0-9a-f]{64}$/.test(key)) return;
@@ -78,6 +88,7 @@ function doPost(e) {
           const merged = values.map((v, i) => (v === '' && r[HEADER[i]] === undefined ? old[i] : v));
           const act = callActivity(old, merged, false);
           if (act) activity.push(act);
+          fieldChanges(old, merged).forEach(c => changes.push(c));
           table[where.get(key)] = merged;
           updated++;
         } else if (!where.has(key)) {
@@ -94,10 +105,15 @@ function doPost(e) {
         const calls = callTab(sheet.getParent());
         calls.getRange(calls.getLastRow() + 1, 1, activity.length, CALL_HEADER.length).setValues(activity);
       }
+      if (changes.length) {
+        const log = logTab(sheet.getParent());
+        log.getRange(log.getLastRow() + 1, 1, changes.length, LOG_HEADER.length).setValues(changes);
+      }
       if (body.watermark && /^\d{4}-\d{2}-\d{2}T/.test(String(body.watermark))) {
         props.setProperty('WATERMARK', String(body.watermark).slice(0, 40));
       }
-      return reply({ok: true, added: added, updated: updated, call_activity: activity.length});
+      return reply({ok: true, added: added, updated: updated, call_activity: activity.length,
+        status_changes: changes.length});
     } finally {
       lock.releaseLock();
     }
@@ -140,6 +156,31 @@ function callActivity(old, now, isNew) {
   if (!added.some(a => a > 0)) return null;
   return [old ? old[at('captured_at')] : '', now[at('captured_at')], now[0], now[at('TeleCRM ID')], now[at('Name')],
     now[at('Assignee')], now[at('Status')]].concat(added, totals.map(t => (t === null ? '' : t)), [isNew ? 'yes' : 'no']);
+}
+
+// Zenrad_StatusLog rows for the logged fields whose value changed. A blank new value is logged too (a field cleared),
+// but only when the capture actually read that field: unread fields keep their old value and so never differ.
+function fieldChanges(old, now) {
+  const at = c => HEADER.indexOf(c);
+  const text = v => (v === null || v === undefined ? '' : String(v)).trim();
+  const out = [];
+  LOGGED_FIELDS.forEach(f => {
+    const a = text(old[at(f)]), b = text(now[at(f)]);
+    if (a === b) return;
+    out.push([old[at('captured_at')], now[at('captured_at')], now[0], now[at('TeleCRM ID')], now[at('Name')],
+      now[at('Assignee')], f, a, b]);
+  });
+  return out;
+}
+
+function logTab(book) {
+  let sheet = book.getSheetByName(LOG_TAB);
+  if (!sheet) {
+    sheet = book.insertSheet(LOG_TAB);
+    sheet.getRange(1, 1, 1, LOG_HEADER.length).setValues([LOG_HEADER]).setFontWeight('bold');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
 }
 
 function callTab(book) {

@@ -15,6 +15,12 @@ Copies TeleCRM leads that changed recently into a Google Sheet, every 30 minutes
 5. Call activity (receiver v5): when a lead's Calls Count, Connected Call Count or Total Call Duration went up since
    the previous run, the receiver adds one row to the tab `Zenrad_CallActivity`: the time window, the lead, its
    assignee and status, and the calls, connected calls and talk seconds added. No extra lead is opened for this.
+6. Status log (receiver v6): when a lead's Status, Assignee, Rating, Interested Project, Next Follow-up On or a site
+   visit date changed since the previous run, one row per changed field goes to the tab `Zenrad_StatusLog` (old value,
+   new value, time window). TeleCRM's list shows only the current value, so two changes inside one window show as one.
+
+Each run reads the leads with activity since the previous run (with a 15-minute overlap). Once a night, the first run
+after 02:00 India time re-reads the past 24 hours as a safety net (set by `tools/run_timer.gs`).
 
 ## Safety
 

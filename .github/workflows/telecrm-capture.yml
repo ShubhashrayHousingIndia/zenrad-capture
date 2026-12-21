@@ -29,7 +29,7 @@ jobs:
   capture:
     # ubuntu-latest moved to 26.04, where Playwright 1.55 cannot install Chromium.
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 20   # the nightly 24-hour sweep reads up to 40 pages per pass
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
