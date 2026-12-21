@@ -25,6 +25,10 @@
  * Script Property EXPORT_SHEET_ID), one tab per export. Rows are written to a loading tab and swapped in only when all
  * have arrived. Cells are stored as plain text exactly as exported; a value that starts with "=" gets a leading
  * apostrophe so it can never run as a formula. The "_exports" tab lists each copy (tab, rows, columns, times).
+ *
+ * v9 (22 Dec 2026): smaller export tabs. Google allows 10 million cells per spreadsheet, empty ones included, and a new
+ * tab starts with 26 columns. The loading tab now keeps only as many columns as the export has. No exported column or
+ * row is removed.
  */
 
 const TAB = 'Zenrad_Leads';
@@ -168,6 +172,7 @@ function exportAction(body) {
       if (old) book.deleteSheet(old);
       const sheet = book.insertSheet(loadingName);
       ensureCols(sheet, header.length);
+      dropSpareCols(sheet, header.length);
       sheet.getRange(1, 1, 1, header.length).setNumberFormat('@').setValues([header]).setFontWeight('bold');
       sheet.setFrozenRows(1);
       return {ok: true};
@@ -219,6 +224,12 @@ function textCell(v) {
 function ensureCols(sheet, upTo) {
   const max = sheet.getMaxColumns();
   if (upTo > max) sheet.insertColumnsAfter(max, upTo - max);
+}
+
+// Only for a loading tab that was just made and is still empty: remove the columns the export does not use.
+function dropSpareCols(sheet, keep) {
+  const max = sheet.getMaxColumns();
+  if (max > keep) sheet.deleteColumns(keep + 1, max - keep);
 }
 
 function doGet() {
