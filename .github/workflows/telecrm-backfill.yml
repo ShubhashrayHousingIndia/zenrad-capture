@@ -1,0 +1,65 @@
+name: TeleCRM backfill
+
+# One-off history load (approved 21 Dec 2026): reads every lead with activity since a date, newest first, at 100 rows per
+# page (the owner said yes to switching TeleCRM's page size to 100 and back to 20 at the end), into the same Google
+# Sheet. Started by hand only. It shares the capture's queue, so the two never run at the same time. Same pace and
+# stops as the capture; after a stop that needs a person it switches the capture schedule off.
+on:
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "Read leads with activity on or after this date (YYYY-MM-DD, India time)"
+        default: "2026-11-17"
+      max_pages:
+        description: "Most pages to read per pass, 100 rows each (1-500)"
+        default: "400"
+
+permissions:
+  contents: read
+  actions: write   # only to switch the capture schedule off after a stop
+
+concurrency:
+  group: telecrm-capture
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    # ubuntu-latest moved to 26.04, where Playwright 1.55 cannot install Chromium.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cache the browser download
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-1.55.0-chromium-ubuntu-24.04
+      - name: Install Playwright
+        run: |
+          pip install playwright==1.55.0
+          if [ "${{ steps.browser-cache.outputs.cache-hit }}" = "true" ]; then
+            python -m playwright install-deps chromium
+          else
+            python -m playwright install --with-deps chromium
+          fi
+      - name: Load lead history into the Google Sheet
+        id: capture
+        env:
+          TELECRM_USER: ${{ secrets.TELECRM_USER }}
+          TELECRM_PASS: ${{ secrets.TELECRM_PASS }}
+          SHEET_WEBHOOK_URL: ${{ secrets.SHEET_WEBHOOK_URL }}
+          SHEET_SECRET: ${{ secrets.SHEET_SECRET }}
+          CAPTURE_MAX_PAGES: ${{ github.event.inputs.max_pages || '400' }}
+          CAPTURE_BACKFILL_SINCE: ${{ github.event.inputs.since || '2026-11-17' }}
+        run: python tools/telecrm_capture.py
+      - name: Switch the schedule off after a stop that needs a person
+        if: always() && steps.capture.outputs.pause == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow disable "TeleCRM capture" -R "${{ github.repository }}"
+          echo "The schedule is now off. Check TeleCRM, then Actions > TeleCRM capture > Enable workflow." >> "$GITHUB_STEP_SUMMARY"

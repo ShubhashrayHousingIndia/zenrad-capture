@@ -22,6 +22,15 @@ Copies TeleCRM leads that changed recently into a Google Sheet, every 30 minutes
 Each run reads the leads with activity since the previous run (with a 15-minute overlap). Once a night, the first run
 after 02:00 India time re-reads the past 24 hours as a safety net (set by `tools/run_timer.gs`).
 
+## Backfill (one-off history load)
+
+Actions > TeleCRM backfill > Run workflow, with a start date (default 2026-11-17). It reads every lead with activity on
+or after that date, newest first, at 100 rows per page, in both passes, and adds or updates them in `Zenrad_Leads`.
+It switches TeleCRM's rows-per-page to 100 at the start and back to 20 at the end (the owner said yes on 21 Dec 2026);
+the report says `page_size_back_to_20`. It shares the capture's queue, so the 30-minute runs wait while it runs (up to
+2.5 hours). Leads new to the Sheet add no call-activity rows; changes to leads already there are logged. It needs
+receiver v7 or later.
+
 ## Safety
 
 - No passwords, keys, phone numbers or emails are stored. The login and the Sheet secret come from GitHub secrets.

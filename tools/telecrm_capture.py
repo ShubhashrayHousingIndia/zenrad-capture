@@ -71,6 +71,14 @@ PHONEISH = re.compile(r"[\d][\d\s\-+().]{8,}[\d]")
 
 # Limits. The environment can lower them, never raise them past the hard caps.
 HARD_MAX_PAGES = 40
+# Backfill (approved 21 Dec 2026): one long run that reads back to a given date at 100 rows per page (the owner said yes
+# to switching TeleCRM's page size to 100 and back to 20 at the end). Same pace and stops as every run.
+HARD_BACKFILL_PAGES = 500
+BACKFILL_PAGE_SIZE, NORMAL_PAGE_SIZE = 100, 20
+UPSERT_CHUNK = 1000
+PAGER_RX = re.compile(r"(\d+)\s*[\u2013\-]\s*(\d+)\s+of\s+(\d+)")
+PAGE_SIZE_SEL = ("[class*=paginat] [role=combobox], [class*=paginat] select, [class*=page-size], [class*=pageSize], "
+                 "[class*=paginator] [role=combobox], [class*=paginator] select")
 HARD_MAX_OPENS = 60   # most leads opened per run to read their TeleCRM ID
 LEAD_ID_RX = re.compile(r"/l/([0-9a-f]{24})(?:[/?#]|$)")
 OVERLAP = timedelta(minutes=15)
@@ -79,6 +87,9 @@ FIRST_RUN_WINDOW = timedelta(hours=24)
 
 # Stops that can clear by themselves; every other stop switches the schedule off until a person turns it back on.
 TRANSIENT = ("could not reach the Sheet receiver", "the Sheet receiver did not answer", "could not read robots.txt")
+
+
+RUN_NOTES: dict = {}  # facts the report must show even when a run stops (e.g. whether the page size was put back)
 
 
 class Stop(Exception):
@@ -288,6 +299,47 @@ def set_columns(page, untick: list[str], tick: list[str], expected: list[str]) -
     for h in headers:
         if NEVER_READ.search(h):
             raise Stop("a column that must never be read is showing")
+
+
+def pager_range(page) -> tuple[int, int, int] | None:
+    """(first, last, total) from the pager text such as '1\u2013100 of 33901'."""
+    texts = page.evaluate("""() => [...document.querySelectorAll('[class*=paginat], [class*=paginator]')]
+        .filter(e => e.getClientRects().length).map(e => (e.innerText || '').replace(/\\s+/g, ' '))""")
+    for t in texts:
+        m = PAGER_RX.search(t)
+        if m:
+            return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    return None
+
+
+OPTION_MARK_JS = """(size) => {
+  const skip = e => e.closest('table, [class*=paginat], [class*=paginator]');
+  const hits = [...document.querySelectorAll('body *')].filter(e => e.children.length === 0 && e.getClientRects().length
+    && (e.innerText || '').trim() === String(size) && !skip(e));
+  hits.forEach((e, i) => e.setAttribute('data-zenrad-size-option', i === 0 ? 'pick' : 'other'));
+  return hits.length;
+}"""
+
+
+def set_page_size(page, size: int) -> None:
+    """Choose `size` rows per page in the pager's dropdown, as a person would, and check that the list shows it."""
+    now = pager_range(page)
+    if now and now[0] == 1 and now[1] == min(size, now[2]):
+        return
+    ctl = page.locator(PAGE_SIZE_SEL)
+    if not ctl.count():
+        raise Stop("the rows-per-page control was not found (page changed)")
+    ctl.first.click(timeout=8000)
+    pause(page, 1.5, 3)
+    if not page.evaluate(OPTION_MARK_JS, size):
+        page.keyboard.press("Escape")
+        raise Stop("the rows-per-page list has no %d (page changed)" % size)
+    page.locator("[data-zenrad-size-option=pick]").first.click(timeout=8000)
+    pause(page, 5, 7)
+    check_page(page)
+    now = pager_range(page)
+    if not (now and now[0] == 1 and now[1] == min(size, now[2])):
+        raise Stop("the list did not switch to %d rows per page (page changed)" % size)
 
 
 def _click_columns_text(page) -> bool:
@@ -505,7 +557,16 @@ def run() -> dict:
     url, secret = os.environ.get("SHEET_WEBHOOK_URL", ""), os.environ.get("SHEET_SECRET", "")
     if not (user and password and url and secret):
         raise Stop("TELECRM_USER, TELECRM_PASS, SHEET_WEBHOOK_URL and SHEET_SECRET must all be set")
-    max_pages = env_int("CAPTURE_MAX_PAGES", 15, 1, HARD_MAX_PAGES)
+    backfill = None
+    if os.environ.get("CAPTURE_BACKFILL_SINCE"):
+        try:
+            backfill = datetime.strptime(os.environ["CAPTURE_BACKFILL_SINCE"].strip()[:10], "%Y-%m-%d").replace(tzinfo=IST)
+        except ValueError:
+            raise Stop("CAPTURE_BACKFILL_SINCE must be a date like 2026-11-17") from None
+    if backfill:
+        max_pages = env_int("CAPTURE_MAX_PAGES", 400, 1, HARD_BACKFILL_PAGES)
+    else:
+        max_pages = env_int("CAPTURE_MAX_PAGES", 15, 1, HARD_MAX_PAGES)
     # Off by default since 21 Dec 2026: opening a lead in TeleCRM updates its Last Activity (seen in the Sheet: 33 leads
     # got a new Last Activity at the exact seconds they were opened). Turn on only with the owner's yes.
     max_opens = env_int("CAPTURE_MAX_OPENS", 0, 0, HARD_MAX_OPENS)
@@ -517,9 +578,14 @@ def run() -> dict:
     redo_hours = env_int("CAPTURE_SINCE_HOURS", 0, 0, 72)  # one-off re-read, e.g. to fill a new column
     if redo_hours:
         since = started - timedelta(hours=redo_hours)
+    if backfill:
+        if backfill > started or started - backfill > timedelta(days=120):
+            raise Stop("the backfill date must be within the last 120 days")
+        since = backfill
 
     check_robots()
-    report: dict = {"since": since.isoformat(timespec="minutes"), "max_pages": max_pages}
+    report: dict = {"since": since.isoformat(timespec="minutes"), "max_pages": max_pages, "backfill": bool(backfill)}
+    size_changed = False
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=os.environ.get("CAPTURE_HEADLESS", "1") == "1")
         context = browser.new_context(viewport={"width": 1600, "height": 900}, accept_downloads=False)
@@ -531,6 +597,9 @@ def run() -> dict:
             cols_a = SAVED_COLUMNS + PASS_A_TICK
             set_columns(page, [], PASS_A_TICK, cols_a)
             sort_newest_first(page)
+            if backfill:
+                size_changed = True
+                set_page_size(page, BACKFILL_PAGE_SIZE)
             ids = LeadIds(lambda keys: call_receiver(url, secret, {"action": "ids", "keys": keys}).get("ids") or {},
                           max_opens)
             rows_a, pages_a, done_a = read_pass(page, cols_a, since, max_pages, ids)
@@ -543,8 +612,17 @@ def run() -> dict:
             cols_b = [c for c in SAVED_COLUMNS if c not in PASS_B_UNTICK] + PASS_B_TICK
             set_columns(page, PASS_B_UNTICK, PASS_B_TICK, cols_b)
             sort_newest_first(page)
+            if backfill:
+                set_page_size(page, BACKFILL_PAGE_SIZE)
             rows_b, pages_b, done_b = read_pass(page, cols_b, since, max_pages)
         finally:
+            if size_changed:  # put TeleCRM's page size back to 20, unless the page is a stop page
+                try:
+                    check_page(page)
+                    set_page_size(page, NORMAL_PAGE_SIZE)
+                    RUN_NOTES["page_size_back_to_20"] = True
+                except Exception:
+                    RUN_NOTES["page_size_back_to_20"] = False
             context.close()
             browser.close()
 
@@ -555,15 +633,21 @@ def run() -> dict:
     # If a pass hit the page limit, keep the old watermark so the next run catches up instead of skipping leads.
     # The first run has no old watermark: it starts from what it read (older leads are not backfilled).
     # Leads still waiting for their ID are read again next run: keep the watermark until none are left.
-    moved = bool(newest and not ids.pending and ((done_a and done_b) or not mark or redo_hours))
+    moved = bool(newest and not ids.pending and ((done_a and done_b) or not mark or redo_hours) and not backfill)
     if moved and mark and newest < mark:
         moved = False  # never move the watermark backwards
     watermark = newest.isoformat() if moved else (mark.isoformat() if mark else None)
-    result = call_receiver(url, secret, {"action": "upsert", "columns": CAPTURE_COLUMNS, "rows": rows,
-                                         "watermark": watermark, "captured_at": started.isoformat(timespec="seconds")})
+    result: dict = {"added": 0, "updated": 0}
+    for i in range(0, max(len(rows), 1), UPSERT_CHUNK):  # big backfills go in parts the receiver can take
+        part = call_receiver(url, secret, {"action": "upsert", "columns": CAPTURE_COLUMNS, "rows": rows[i:i + UPSERT_CHUNK],
+                                           "watermark": watermark, "captured_at": started.isoformat(timespec="seconds"),
+                                           "backfill": bool(backfill)})
+        for k in ("added", "updated", "call_activity", "status_changes"):
+            result[k] = (result.get(k) or 0) + (part.get(k) or 0)
     report.update({"pass_a": {"rows": len(rows_a), "pages": pages_a, "reached_last_run": done_a},
                    "pass_b": {"rows": len(rows_b), "pages": pages_b, "reached_last_run": done_b},
                    "leads_sent": len(rows), "added": result.get("added"), "updated": result.get("updated"),
+                   "call_activity_rows": result.get("call_activity"), "status_log_rows": result.get("status_changes"),
                    "watermark_moved": moved,
                    "lead_ids": {"already_known": ids.known, "opened": ids.opened, "new_found": len(ids.found),
                                 "waiting": ids.pending, "stopped_opening": ids.broken,
@@ -583,8 +667,9 @@ def main() -> int:
     secrets = [os.environ.get(k) for k in ("TELECRM_USER", "TELECRM_PASS", "SHEET_SECRET", "SHEET_WEBHOOK_URL")]
     try:
         report, code = {"result": "done", **run()}, 0
+        report.update(RUN_NOTES)
     except Stop as e:
-        report, code = {"result": "stopped", "reason": str(e)}, 1
+        report, code = {"result": "stopped", "reason": str(e), **RUN_NOTES}, 1
         if not str(e).startswith(TRANSIENT):  # needs a person: tell the workflow to switch the schedule off
             report["schedule_switched_off"] = True
             out = os.environ.get("GITHUB_OUTPUT")
@@ -592,7 +677,7 @@ def main() -> int:
                 with open(out, "a", encoding="utf-8") as fh:
                     fh.write("pause=true\n")
     except Exception as e:  # Playwright messages can quote page content, so keep only the error type
-        report, code = {"result": "error", "type": type(e).__name__}, 1
+        report, code = {"result": "error", "type": type(e).__name__, **RUN_NOTES}, 1
     text = json.dumps(report, indent=2)
     for s in secrets:
         if s and len(s) >= 3:

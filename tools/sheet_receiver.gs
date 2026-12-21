@@ -15,6 +15,9 @@
  * v6 (21 Dec 2026): status log. When a lead already in the Sheet shows a different Status, Assignee, Rating,
  * Interested Project, Next Follow-up On, Site Visit Schedule Date or Site Visit Done Date, one row per changed field is
  * added to the tab "Zenrad_StatusLog": the window, the lead, the field, the old value and the new value.
+ *
+ * v7 (21 Dec 2026): backfill. A backfill upsert (backfill: true) adds leads new to the Sheet without call-activity
+ * rows, so the one-off history load does not flood Zenrad_CallActivity. Changes to leads already there are logged.
  */
 
 const TAB = 'Zenrad_Leads';
@@ -92,7 +95,7 @@ function doPost(e) {
           table[where.get(key)] = merged;
           updated++;
         } else if (!where.has(key)) {
-          const act = callActivity(null, values, true);
+          const act = body.backfill ? null : callActivity(null, values, true);
           if (act) activity.push(act);
           appends.push(values);
           where.set(key, -1);
@@ -100,13 +103,18 @@ function doPost(e) {
         }
       });
       if (updated) sheet.getRange(2, 1, table.length, HEADER.length).setValues(table);
-      if (appends.length) sheet.getRange(last + 1, 1, appends.length, HEADER.length).setValues(appends);
+      if (appends.length) {
+        ensureRows(sheet, last + appends.length);
+        sheet.getRange(last + 1, 1, appends.length, HEADER.length).setValues(appends);
+      }
       if (activity.length) {
         const calls = callTab(sheet.getParent());
+        ensureRows(calls, calls.getLastRow() + activity.length);
         calls.getRange(calls.getLastRow() + 1, 1, activity.length, CALL_HEADER.length).setValues(activity);
       }
       if (changes.length) {
         const log = logTab(sheet.getParent());
+        ensureRows(log, log.getLastRow() + changes.length);
         log.getRange(log.getLastRow() + 1, 1, changes.length, LOG_HEADER.length).setValues(changes);
       }
       if (body.watermark && /^\d{4}-\d{2}-\d{2}T/.test(String(body.watermark))) {
@@ -171,6 +179,12 @@ function fieldChanges(old, now) {
       now[at('Assignee')], f, a, b]);
   });
   return out;
+}
+
+// A new tab has 1,000 rows; add rows before writing past the end (the backfill can add thousands of leads).
+function ensureRows(sheet, upTo) {
+  const max = sheet.getMaxRows();
+  if (upTo > max) sheet.insertRowsAfter(max, upTo - max + 500);
 }
 
 function logTab(book) {
