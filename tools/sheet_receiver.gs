@@ -29,6 +29,12 @@
  * v9 (22 Dec 2026): smaller export tabs. Google allows 10 million cells per spreadsheet, empty ones included, and a new
  * tab starts with 26 columns. The loading tab now keeps only as many columns as the export has. No exported column or
  * row is removed.
+ *
+ * v10 (22 Dec 2026): full exports as files, recent rows in the Sheet (the owner chose the last 90 days). Before a tab is
+ * replaced, the job sends the complete export as a zip file (archive_file). It is saved in the Google Drive folder
+ * "Zenrad TeleCRM archive" (made on first use; its id is kept in the Script Property ARCHIVE_FOLDER_ID), read back and
+ * compared. There is one file per export and month: a newer copy of the same month replaces the older one, which goes to
+ * the Drive bin. A large export comes in numbered parts. A file with far fewer rows than the last saved one is refused. Run setupArchive once from the editor.
  */
 
 const TAB = 'Zenrad_Leads';
@@ -77,6 +83,7 @@ function doPost(e) {
     if (body.action === 'export_begin' || body.action === 'export_rows' || body.action === 'export_commit') {
       return reply(exportAction(body));
     }
+    if (body.action === 'archive_file') return reply(archiveAction(body));
     if (body.action !== 'upsert') return reply({ok: false, error: 'unknown action'});
     if (JSON.stringify(body.columns) !== JSON.stringify(COLUMNS)) return reply({ok: false, error: 'column list changed'});
     const rows = Array.isArray(body.rows) ? body.rows : [];
@@ -147,6 +154,10 @@ function doPost(e) {
 const EXPORT_BOOK_NAME = 'Zenrad TeleCRM exports';
 const EXPORT_TABS = ['Leads export', 'Calls SIM export', 'Calls CallerDesk export', 'User notes export'];
 const EXPORT_MAX_ROWS_PER_CALL = 5000;
+const EXPORT_LOG_HEADER = ['tab', 'rows', 'columns', 'exported_at', 'copied_at', 'rows_in_file', 'saved_file', 'note'];
+const ARCHIVE_FOLDER_NAME = 'Zenrad TeleCRM archive';
+const ARCHIVE_MAX_CHARS = 48 * 1024 * 1024;  // base64; Google allows 50 MB per request
+const ARCHIVE_MIN_SHARE = 0.9;  // refuse a file with less than 90% of the rows of the last saved one
 
 function exportBook() {
   const props = PropertiesService.getScriptProperties();
@@ -200,19 +211,91 @@ function exportAction(body) {
     if (current) book.deleteSheet(current);
     sheet.setName(tab);
     let log = book.getSheetByName('_exports');
-    if (!log) {
-      log = book.insertSheet('_exports');
-      log.getRange(1, 1, 1, 5).setValues([['tab', 'rows', 'columns', 'exported_at', 'copied_at']]).setFontWeight('bold');
-    }
+    if (!log) log = book.insertSheet('_exports');
+    log.getRange(1, 1, 1, EXPORT_LOG_HEADER.length).setValues([EXPORT_LOG_HEADER]).setFontWeight('bold');
     ensureRows(log, log.getLastRow() + 1);
-    log.getRange(log.getLastRow() + 1, 1, 1, 5).setNumberFormat('@')
-      .setValues([[tab, String(got), String(width), String(body.exported_at || '').slice(0, 40), new Date().toISOString()]]);
+    log.getRange(log.getLastRow() + 1, 1, 1, EXPORT_LOG_HEADER.length).setNumberFormat('@')
+      .setValues([[tab, String(got), String(width), String(body.exported_at || '').slice(0, 40), new Date().toISOString(),
+        textCell(body.full_rows), textCell(body.file).slice(0, 80), textCell(body.note).slice(0, 120)]]);
     const first = book.getSheetByName('Sheet1');
     if (first && book.getSheets().length > 1 && first.getLastRow() === 0) book.deleteSheet(first);
     return {ok: true, rows: got};
   } finally {
     lock.releaseLock();
   }
+}
+
+// Run this once from the editor (choose setupArchive, then Run): it asks for the Drive permission and makes the folder.
+function setupArchive() {
+  const folder = archiveFolder();
+  console.log('Ready. Full exports will be saved in the Drive folder "' + folder.getName() + '".');
+}
+
+function archiveFolder() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('ARCHIVE_FOLDER_ID');
+  if (id) return DriveApp.getFolderById(id);
+  const folder = DriveApp.createFolder(ARCHIVE_FOLDER_NAME);
+  props.setProperty('ARCHIVE_FOLDER_ID', folder.getId());
+  return folder;
+}
+
+// Save one complete export as a zip file and check the saved copy before answering ok. Only files with this export's own
+// name, in this script's own folder, are ever moved to the bin.
+function archiveAction(body) {
+  const tab = String(body.tab || '');
+  if (EXPORT_TABS.indexOf(tab) < 0) return {ok: false, error: 'unknown export tab'};
+  const month = String(body.month || ''), md5 = String(body.md5 || ''), rows = Number(body.rows);
+  if (!/^20\d{2}-(0[1-9]|1[0-2])$/.test(month) || !/^[0-9a-f]{32}$/.test(md5) || !(rows > 0)) return {ok: false, error: 'bad file details'};
+  const part = Number(body.part || 1), parts = Number(body.parts || 1);
+  if (!(part >= 1 && part <= parts && parts <= 50 && part % 1 === 0 && parts % 1 === 0)) return {ok: false, error: 'bad file details'};
+  const data = String(body.data || '');
+  if (!data || data.length > ARCHIVE_MAX_CHARS) return {ok: false, error: 'the file is missing or too large'};
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    let folder;
+    try {
+      folder = archiveFolder();
+    } catch (err) {
+      return {ok: false, error: 'archive not set up: run setupArchive'};
+    }
+    if (folder.isTrashed()) return {ok: false, error: 'the archive folder is in the Drive bin'};
+    const props = PropertiesService.getScriptProperties();
+    const before = Number(props.getProperty('ARCHIVE_ROWS ' + tab) || 0);
+    if (rows < before * ARCHIVE_MIN_SHARE) return {ok: false, error: 'far fewer rows than the last saved file: ' + rows + ', was ' + before};
+    const bytes = Utilities.base64Decode(data);
+    if (md5Hex(bytes) !== md5) return {ok: false, error: 'the file arrived damaged'};
+    const single = tab + ' ' + month + '.zip';
+    const name = parts > 1 ? tab + ' ' + month + ' part ' + part + '.zip' : single;
+    const file = folder.createFile(Utilities.newBlob(bytes, 'application/zip', name));
+    const saved = DriveApp.getFileById(file.getId()).getBlob().getBytes();
+    if (md5Hex(saved) !== md5) {
+      file.setTrashed(true);
+      return {ok: false, error: 'the saved file differs from the export'};
+    }
+    binOlder(folder, name, file.getId());
+    if (part === parts) {
+      if (parts > 1) binOlder(folder, single, '');  // this month's earlier copy, from before it needed parts
+      props.setProperty('ARCHIVE_ROWS ' + tab, String(rows));
+    }
+    return {ok: true, name: name, bytes: saved.length};
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function binOlder(folder, name, keepId) {
+  const same = folder.getFilesByName(name);
+  while (same.hasNext()) {
+    const old = same.next();
+    if (old.getId() !== keepId) old.setTrashed(true);
+  }
+}
+
+function md5Hex(bytes) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, bytes)
+    .map(b => ('0' + ((b + 256) % 256).toString(16)).slice(-2)).join('');
 }
 
 // Exactly as exported, as text; only a leading "=" is escaped so a cell can never become a formula.
