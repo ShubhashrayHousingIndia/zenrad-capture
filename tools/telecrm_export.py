@@ -22,7 +22,7 @@ from http.client import HTTPException, HTTPSConnection
 from urllib.parse import unquote, urljoin, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from telecrm_capture import (IST, ORIGIN, TRANSIENT, Stop, call_receiver, check_page, check_robots,  # noqa: E402
+from telecrm_capture import (IST, ORIGIN, ROBOTS_PATHS, TRANSIENT, Stop, call_receiver, check_page, check_robots,  # noqa: E402
                              open_leads, pause, sign_in_once)
 
 # (menu item, saved setup name in TeleCRM, tab in the export Sheet)
@@ -39,6 +39,12 @@ MUST_HAVE = {
     "calls_cdesk": {"Lead id", "Caller", "Call Type", "Action Created At"},
     "notes": {"Lead id", "User Note"},
 }
+# The activity panel opens on "Last 7 Days" and offers All, Today, Yesterday, Last 7 Days and Custom (seen 22 Dec 2026).
+# Each copy replaces its tab, so it must hold the whole history: choose "All", then check how far back the file goes.
+ALL_TIME = "All"
+RANGE_LABEL = re.compile(r"^\s*(All|Today|Yesterday|Last 7 Days|Custom)\s*$")
+HISTORY_COLUMN = {"calls_sim": "Call Start Time", "calls_cdesk": "Action Created At", "notes": "Action Created At"}
+MIN_HISTORY_DAYS = 90
 NOTICE_WORD = {"Export Leads": "Leads", "Activity Report": "Report"}  # "Your Leads download (...) is ready for download"
 GROUPS = {"all": list(EXPORTS), "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
 CHUNK_ROWS = 2000          # rows per call to the Sheet receiver
@@ -46,6 +52,7 @@ MAX_ROWS = 400_000         # refuse anything larger than this per file
 DOWNLOAD_WAIT_MS = 180_000  # once "Download File" is clicked
 READY_WAIT_S = 900          # TeleCRM queues the export; wait up to 15 minutes for "Download Ready"
 MAX_CELL = 49_000          # Google Sheets allows 50,000 characters per cell
+LEADS_PATH = ROBOTS_PATHS[1]  # the All Leads list, checked against robots.txt at the start
 REPORT_HOST = "telecrm-reports.s3.ap-south-1.amazonaws.com"
 IN_PAGE_FILES = ("blob:" + ORIGIN + "/", "data:")
 MAX_REPORT_BYTES = 512 * 1024 * 1024
@@ -117,6 +124,18 @@ def fetch_report(url: str, path: str) -> None:
         conn.close()
 
 
+def reload_leads(page) -> None:
+    """After an export its panel stays open over the list, so start the next export from a freshly loaded list."""
+    page.goto(ORIGIN + LEADS_PATH, wait_until="domcontentloaded", timeout=45000)
+    pause(page, 5, 7)
+    check_page(page)
+    menu = page.get_by_text(re.compile(r"^\s*Filters\s*$"))
+    for _ in range(10):  # a slow load can draw the menu late: wait up to ~20 s, then open_leads decides
+        if any(menu.nth(i).is_visible() for i in range(min(menu.count(), 5))):
+            break
+        page.wait_for_timeout(2000)
+
+
 def click_actions_item(page, item: str) -> None:
     btn = page.locator("button, [role=button]").filter(has_text=re.compile(r"^\s*Actions\s*$"))
     vis = [i for i in range(min(btn.count(), 5)) if btn.nth(i).is_visible()]
@@ -142,6 +161,40 @@ def open_setup(page, setup: str) -> None:
     cfg.nth(cv[0]).click(timeout=8000)
     pause(page, 5, 7)
     check_page(page)
+
+
+def choose_all_history(page) -> None:
+    """Set the activity panel's date range to "All" for this export only; the saved setup is not changed."""
+    box = page.locator("p-select [role=combobox]").filter(has_text=RANGE_LABEL).filter(visible=True)
+    if box.count() != 1:
+        raise Stop("the export date range was not found (page changed)")
+    if box.inner_text().strip() != ALL_TIME:
+        box.click(timeout=8000)
+        pause(page, 1, 2)
+        choice = page.get_by_role("option", name=ALL_TIME, exact=True).filter(visible=True)
+        if choice.count() != 1:
+            page.keyboard.press("Escape")
+            raise Stop("the export date range does not offer '%s' (page changed)" % ALL_TIME)
+        choice.click(timeout=8000)
+        pause(page, 5, 7)
+        check_page(page)
+    if box.count() != 1 or box.inner_text().strip() != ALL_TIME:
+        raise Stop("the export date range did not change to '%s'" % ALL_TIME)
+
+
+def check_history(key: str, header: list[str], body: list[list[str]], now: datetime) -> str:
+    """The oldest day in an activity file. A file that covers only recent days must not replace the full history."""
+    col, days = header.index(HISTORY_COLUMN[key]), []
+    for row in body:
+        try:
+            days.append(datetime.strptime(row[col][:10], "%d/%m/%Y").date())
+        except ValueError:
+            pass
+    if not days or len(days) < len(body) * 0.95:
+        raise Stop("the export dates could not be read; the tab was not touched")
+    if (now.date() - min(days)).days < MIN_HISTORY_DAYS:
+        raise Stop("the export covers only recent days; the tab was not touched")
+    return min(days).isoformat()
 
 
 def save_ready_file(page, link, path: str) -> None:
@@ -330,10 +383,14 @@ def run(which: list[str]) -> dict:
             del user, password
             for key in which:
                 item, setup, tab = EXPORTS[key]
+                if key != which[0]:
+                    reload_leads(page)
                 open_leads(page)
                 try:
                     click_actions_item(page, item)
                     open_setup(page, setup)
+                    if key in HISTORY_COLUMN:
+                        choose_all_history(page)
                     path = download(page, tmpdir, NOTICE_WORD[item])
                 except Stop as e:
                     if str(e).startswith(("no Download button", "the saved export setup", "the export is not", "the export was not ready")):
@@ -347,10 +404,12 @@ def run(which: list[str]) -> dict:
                     os.remove(path)  # the file never outlives this step
                 if not MUST_HAVE[key] <= set(header):
                     raise Stop("the export file does not have the columns of '%s'; its tab was not touched" % tab)
-                exported_at = datetime.now(IST).isoformat(timespec="seconds")
+                now = datetime.now(IST)
+                oldest = check_history(key, header, body, now) if key in HISTORY_COLUMN else None
+                exported_at = now.isoformat(timespec="seconds")
                 res = send(url, secret, tab, header, body, exported_at)
                 report["exports"][key] = {"result": "copied", "rows": len(body), "columns": len(header),
-                                          "sheet_rows": res.get("rows")}
+                                          "sheet_rows": res.get("rows"), **({"from_day": oldest} if oldest else {})}
                 del header, body
                 page.keyboard.press("Escape")
                 pause(page, 3, 5)

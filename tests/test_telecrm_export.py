@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from http.client import HTTPResponse
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -138,6 +139,67 @@ class WrongFileTests(unittest.TestCase):
     def test_each_header_fits_only_its_own_export(self):
         for key, must in export.MUST_HAVE.items():
             self.assertEqual([k for k, header in self.HEADERS.items() if must <= set(header)], [key])
+
+
+class HistoryTests(unittest.TestCase):
+    """An activity copy replaces its tab, so a file with only recent days must never get that far."""
+
+    NOW = datetime(2026, 12, 22, 4, 0)
+
+    def check(self, *dates, key="calls_sim"):
+        header = ["Lead id", export.HISTORY_COLUMN[key]]
+        return export.check_history(key, header, [["x", d] for d in dates], self.NOW)
+
+    def test_full_history_passes(self):
+        for key in export.HISTORY_COLUMN:
+            self.assertEqual(self.check("21/12/2026 19:48:58", "01/05/2026 10:00:00", key=key), "2026-05-01")
+
+    def test_recent_days_only_stop(self):
+        with self.assertRaisesRegex(Stop, "only recent days") as error:
+            self.check("21/12/2026 19:48:58", "15/12/2026 10:00:00")
+        self.assertFalse(export.stops_capture(str(error.exception)))
+
+    def test_unreadable_dates_stop(self):
+        for dates in ((), ("Dec 21, 2026",), ("01/05/2026 10:00:00", "")):
+            with self.subTest(dates=dates), self.assertRaisesRegex(Stop, "could not be read"):
+                self.check(*dates)
+
+
+class DateRangeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+        pw = cls.enterClassContext(sync_playwright())
+        cls.browser = pw.chromium.launch(executable_path=shutil.which("google-chrome"))
+        cls.addClassCleanup(cls.browser.close)
+
+    def choose(self, *choices, shown="Last 7 Days", works=True):
+        context = self.browser.new_context(offline=True, service_workers="block")
+        self.addCleanup(context.close)
+        self.page = context.new_page()
+        pick = "document.querySelector('#range').textContent=this.textContent;" if works else ""
+        options = "".join(f'<li role="option" aria-label="{c}" onclick="{pick}this.parentElement.hidden=true">{c}</li>' for c in choices)
+        self.page.set_content(f"""<p-select><span role="combobox">20</span></p-select>
+            <p-select><span id="range" role="combobox" onclick="document.querySelector('ul').hidden=false">{shown}</span></p-select>
+            <ul role="listbox" hidden>{options}</ul>""")
+        with patch.object(export, "pause"), patch.object(export, "check_page"):
+            export.choose_all_history(self.page)
+        return self.page.locator("#range").inner_text()
+
+    def test_all_is_chosen(self):
+        self.assertEqual(self.choose("All", "Today", "Yesterday", "Last 7 Days", "Custom"), "All")
+
+    def test_already_all_is_left_alone(self):
+        self.assertEqual(self.choose("All", "Today", shown="All"), "All")
+        self.assertTrue(self.page.locator("ul").is_hidden())
+
+    def test_anything_unexpected_stops_the_export_only(self):
+        for opts in ({"choices": ("Today", "Allowed")}, {"choices": ("All", "Today"), "works": False},
+                     {"choices": ("All",), "shown": "Last 30 Days"}):
+            with self.subTest(**opts), self.assertRaises(Stop) as error:
+                self.choose(*opts.pop("choices"), **opts)
+            self.assertIn("the export date range", str(error.exception))
+            self.assertFalse(export.stops_capture(str(error.exception)))
 
 
 class ReadyNoticeTests(unittest.TestCase):

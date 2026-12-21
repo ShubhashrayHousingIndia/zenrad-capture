@@ -44,7 +44,9 @@ It uses the download link from TeleCRM, including links opened in a new tab, wit
 headers to storage. It does not follow redirects from storage, log signed links or accept incomplete reports. The
 storage response must have a CSV filename and a known size of at most 512 MiB. TeleCRM can show one ready notice several
 times, stacked; exact copies count as one, and notices that say different things stop the export. Each file must have
-the columns of its own export before it may replace a tab. The login, lead capture and backfill
+the columns of its own export before it may replace a tab. The calls and notes exports open on "Last 7 Days": the job
+sets the range to "All" and refuses a file that goes back less than 90 days, so older history is never replaced by a
+short file. The login, lead capture and backfill
 host rules are unchanged. Updating this code does not enable the workflow or start a live export.
 
 Offline tests (Python 3.12, Playwright as in the export workflow, Chromium or Google Chrome installed):
