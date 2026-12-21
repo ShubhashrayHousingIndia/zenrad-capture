@@ -13,6 +13,9 @@ Copies TeleCRM leads that changed recently into a Google Sheet, every 30 minutes
    Sheet are never fetched again.
 4. Sends the lead's name, its TeleCRM ID and 19 lead columns (status, rating, assignee, source, project, dates, call counts and
    campaign) to the Sheet receiver, which adds or updates rows in the tab `Zenrad_Leads`.
+5. Call activity (receiver v5): when a lead's Calls Count, Connected Call Count or Total Call Duration went up since
+   the previous run, the receiver adds one row to the tab `Zenrad_CallActivity`: the time window, the lead, its
+   assignee and status, and the calls, connected calls and talk seconds added. No extra lead is opened for this.
 
 ## Safety
 

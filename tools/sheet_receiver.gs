@@ -7,6 +7,10 @@
  * it on 20 Dec 2026) but never phone numbers or emails: it blanks any value that looks like one, and strips them from names.
  *
  * The shared secret lives in Project Settings > Script Properties as SHARED_SECRET (you create it; it is never in code).
+ *
+ * v5 (21 Dec 2026): call activity. When a lead's Calls Count, Connected Call Count or Total Call Duration goes up
+ * between two runs, one row is added to the tab "Zenrad_CallActivity" with what was added and the time window
+ * (previous capture to this capture). This feeds live call-count and talk-time charts without opening any lead.
  */
 
 const TAB = 'Zenrad_Leads';
@@ -17,6 +21,10 @@ const COLUMNS = ['Status', 'Rating', 'Assignee', 'Lead Source', 'Lead Type', 'In
   'Facebook Ad Set Name', 'Facebook Ad'];
 const HEADER = [KEY].concat(COLUMNS, ['captured_at', 'Name', 'TeleCRM ID']);  // Name added 20 Dec 2026 at the owner's request
 const MAX_ROWS_PER_CALL = 2000;
+const CALL_TAB = 'Zenrad_CallActivity';
+const CALL_HEADER = ['window_from', 'window_to', 'lead_key', 'TeleCRM ID', 'Name', 'Assignee', 'Status',
+  'calls_added', 'connected_added', 'talk_seconds_added', 'calls_total', 'connected_total', 'talk_seconds_total',
+  'first_seen'];
 
 function doPost(e) {
   try {
@@ -59,6 +67,7 @@ function doPost(e) {
       const capturedAt = String(body.captured_at || new Date().toISOString()).slice(0, 40);
       let added = 0, updated = 0;
       const appends = [];
+      const activity = [];
       rows.forEach(r => {
         const key = String(r[KEY] || '');
         if (!/^[0-9a-f]{64}$/.test(key)) return;
@@ -66,9 +75,14 @@ function doPost(e) {
         if (where.has(key) && where.get(key) >= 0) {
           const old = table[where.get(key)];
           // A pass that did not see a column sends nothing for it: keep the value already there.
-          table[where.get(key)] = values.map((v, i) => (v === '' && r[HEADER[i]] === undefined ? old[i] : v));
+          const merged = values.map((v, i) => (v === '' && r[HEADER[i]] === undefined ? old[i] : v));
+          const act = callActivity(old, merged, false);
+          if (act) activity.push(act);
+          table[where.get(key)] = merged;
           updated++;
         } else if (!where.has(key)) {
+          const act = callActivity(null, values, true);
+          if (act) activity.push(act);
           appends.push(values);
           where.set(key, -1);
           added++;
@@ -76,10 +90,14 @@ function doPost(e) {
       });
       if (updated) sheet.getRange(2, 1, table.length, HEADER.length).setValues(table);
       if (appends.length) sheet.getRange(last + 1, 1, appends.length, HEADER.length).setValues(appends);
+      if (activity.length) {
+        const calls = callTab(sheet.getParent());
+        calls.getRange(calls.getLastRow() + 1, 1, activity.length, CALL_HEADER.length).setValues(activity);
+      }
       if (body.watermark && /^\d{4}-\d{2}-\d{2}T/.test(String(body.watermark))) {
         props.setProperty('WATERMARK', String(body.watermark).slice(0, 40));
       }
-      return reply({ok: true, added: added, updated: updated});
+      return reply({ok: true, added: added, updated: updated, call_activity: activity.length});
     } finally {
       lock.releaseLock();
     }
@@ -105,6 +123,31 @@ function tab() {
   }
   if (sheet.getLastColumn() < HEADER.length || sheet.getRange(1, HEADER.length).getValue() !== HEADER[HEADER.length - 1]) {
     sheet.getRange(1, 1, 1, HEADER.length).setValues([HEADER]).setFontWeight('bold');
+  }
+  return sheet;
+}
+
+// One Zenrad_CallActivity row when a lead's call numbers went up, or null. Numbers that went down or are blank add
+// nothing. For a lead seen for the first time, the window has no start and first_seen is 'yes': its totals may
+// include calls from before the capture started.
+function callActivity(old, now, isNew) {
+  const at = c => HEADER.indexOf(c);
+  const num = v => (v === '' || v === null || v === undefined || isNaN(Number(v)) ? null : Number(v));
+  const cols = ['Calls Count', 'Connected Call Count', 'Total Call Duration'];
+  const totals = cols.map(c => num(now[at(c)]));
+  const before = cols.map(c => (old ? num(old[at(c)]) || 0 : 0));  // a blank stored value means no calls yet
+  const added = totals.map((t, i) => (t === null || before[i] === null || t <= before[i] ? 0 : t - before[i]));
+  if (!added.some(a => a > 0)) return null;
+  return [old ? old[at('captured_at')] : '', now[at('captured_at')], now[0], now[at('TeleCRM ID')], now[at('Name')],
+    now[at('Assignee')], now[at('Status')]].concat(added, totals.map(t => (t === null ? '' : t)), [isNew ? 'yes' : 'no']);
+}
+
+function callTab(book) {
+  let sheet = book.getSheetByName(CALL_TAB);
+  if (!sheet) {
+    sheet = book.insertSheet(CALL_TAB);
+    sheet.getRange(1, 1, 1, CALL_HEADER.length).setValues([CALL_HEADER]).setFontWeight('bold');
+    sheet.setFrozenRows(1);
   }
   return sheet;
 }
