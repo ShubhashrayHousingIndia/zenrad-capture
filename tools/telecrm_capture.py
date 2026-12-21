@@ -383,6 +383,8 @@ class LeadIds:
         for key, row in zip(keys, rows):
             if have.get(key) or key in self.found:
                 continue
+            if self.max_opens == 0:  # opening leads is switched off: no lead waits for it
+                continue
             if self.broken or self.opened >= self.max_opens:
                 self.pending += 1
                 continue
@@ -504,7 +506,9 @@ def run() -> dict:
     if not (user and password and url and secret):
         raise Stop("TELECRM_USER, TELECRM_PASS, SHEET_WEBHOOK_URL and SHEET_SECRET must all be set")
     max_pages = env_int("CAPTURE_MAX_PAGES", 15, 1, HARD_MAX_PAGES)
-    max_opens = env_int("CAPTURE_MAX_OPENS", 40, 0, HARD_MAX_OPENS)
+    # Off by default since 21 Dec 2026: opening a lead in TeleCRM updates its Last Activity (seen in the Sheet: 33 leads
+    # got a new Last Activity at the exact seconds they were opened). Turn on only with the owner's yes.
+    max_opens = env_int("CAPTURE_MAX_OPENS", 0, 0, HARD_MAX_OPENS)
     started = datetime.now(IST)
 
     state = call_receiver(url, secret, {"action": "watermark"})
