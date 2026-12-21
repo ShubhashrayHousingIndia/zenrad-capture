@@ -220,7 +220,7 @@ function clean(v) {
 // A lead's name, with anything that looks like an email or phone number taken out (never stored).
 function cleanName(v) {
   if (v === undefined || v === null) return '';
-  let s = String(v).replace(/\S+@\S+/g, ' ');
+  let s = String(v).replace(/\S*@\S*/g, ' ').replace(/\b(?:https?:\/\/|www\.)\S+/gi, ' ');
   s = s.replace(/\+?\d[\d\s\-().]{8,}\d/g, m => ((m.match(/\d/g) || []).length >= 10 ? ' ' : m));
   s = s.replace(/\s+/g, ' ').trim().slice(0, 120);
   if (/^[=+\-@]/.test(s)) s = "'" + s;

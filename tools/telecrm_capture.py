@@ -143,7 +143,8 @@ def clean_value(column: str, text: str) -> str:
 
 def clean_name(text: str) -> str:
     """The lead's name with any email or phone-like run taken out."""
-    text = re.sub(r"\S+@\S+", " ", text or "")
+    text = re.sub(r"\S*@\S*", " ", text or "")  # any word with @, even a part of an address such as "name123@"
+    text = re.sub(r"(?i)\b(?:https?://|www\.)\S+", " ", text)  # no links in names
     text = re.sub(r"\+?[\d][\d\s\-+().]{8,}[\d]", lambda m: " " if sum(ch.isdigit() for ch in m.group()) >= 10 else m.group(), text)
     return " ".join(text.split())[:120]
 
