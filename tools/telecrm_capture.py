@@ -82,6 +82,7 @@ PAGE_SIZE_SEL = ("[class*=paginat] [role=combobox], [class*=paginat] select, [cl
 HARD_MAX_OPENS = 60   # most leads opened per run to read their TeleCRM ID
 LEAD_ID_RX = re.compile(r"/l/([0-9a-f]{24})(?:[/?#]|$)")
 OVERLAP = timedelta(minutes=15)
+NEW_LEAD_WINDOW = timedelta(hours=3)  # only leads created this recently are ever opened to read their ID
 FIRST_RUN_WINDOW = timedelta(hours=24)
 
 
@@ -404,10 +405,15 @@ def exact_time(text: str) -> str:
 class LeadIds:
     """Finds each lead's TeleCRM ID. IDs already in the Sheet are looked up there; for a new lead it opens the lead
     (as a person would, by clicking its name), reads the ID from the page address, and closes it again. Nothing is
-    typed or changed. At most `max_opens` leads are opened per run; the rest wait for the next run."""
+    typed or changed. At most `max_opens` leads are opened per run; the rest wait for the next run.
 
-    def __init__(self, ask, max_opens: int):
-        self.ask, self.max_opens = ask, max_opens
+    Since 21 Dec 2026 only brand-new leads are opened (created on or after `new_since`, a few hours back): opening a
+    lead moves its Last Activity in TeleCRM, and the owner accepted that only for leads that were just created. Older
+    leads without an ID are left alone; the weekly TeleCRM export to Zenrad fills and checks them."""
+
+    def __init__(self, ask, max_opens: int, new_since: datetime | None = None):
+        self.ask, self.max_opens, self.new_since = ask, max_opens, new_since
+        self.skipped_old = 0
         self.found: dict[str, str] = {}
         self.known = self.opened = self.pending = 0
         self.side_effect: bool | None = None
@@ -436,7 +442,11 @@ class LeadIds:
         for key, row in zip(keys, rows):
             if have.get(key) or key in self.found:
                 continue
-            if self.max_opens == 0:  # opening leads is switched off: no lead waits for it
+            if self.max_opens == 0 or self.new_since is None:  # opening leads is off: no lead waits for it
+                continue
+            created = parse_when_iso(clean_value("Created On", row["cells"][ci] or ""))
+            if created is None or created < self.new_since:  # not a brand-new lead: never opened
+                self.skipped_old += 1
                 continue
             if self.broken or self.opened >= self.max_opens:
                 self.pending += 1
@@ -568,9 +578,10 @@ def run() -> dict:
         max_pages = env_int("CAPTURE_MAX_PAGES", 400, 1, HARD_BACKFILL_PAGES)
     else:
         max_pages = env_int("CAPTURE_MAX_PAGES", 15, 1, HARD_MAX_PAGES)
-    # Off by default since 21 Dec 2026: opening a lead in TeleCRM updates its Last Activity (seen in the Sheet: 33 leads
-    # got a new Last Activity at the exact seconds they were opened). Turn on only with the owner's yes.
-    max_opens = env_int("CAPTURE_MAX_OPENS", 0, 0, HARD_MAX_OPENS)
+    # Opening a lead in TeleCRM updates its Last Activity (seen 21 Dec 2026: 33 leads got a new Last Activity at the
+    # exact seconds they were opened). The owner said yes to opening only brand-new leads (created in the last
+    # NEW_LEAD_WINDOW), a few per run, to read their ID. A backfill never opens leads.
+    max_opens = 0 if backfill else env_int("CAPTURE_MAX_OPENS", 10, 0, HARD_MAX_OPENS)
     started = datetime.now(IST)
 
     state = call_receiver(url, secret, {"action": "watermark"})
@@ -602,7 +613,7 @@ def run() -> dict:
                 size_changed = True
                 set_page_size(page, BACKFILL_PAGE_SIZE)
             ids = LeadIds(lambda keys: call_receiver(url, secret, {"action": "ids", "keys": keys}).get("ids") or {},
-                          max_opens)
+                          max_opens, started - NEW_LEAD_WINDOW)
             rows_a, pages_a, done_a = read_pass(page, cols_a, since, max_pages, ids)
 
             page.reload(wait_until="domcontentloaded", timeout=45000)  # back to the saved view
@@ -652,6 +663,7 @@ def run() -> dict:
                    "watermark_moved": moved,
                    "lead_ids": {"already_known": ids.known, "opened": ids.opened, "new_found": len(ids.found),
                                 "waiting": ids.pending, "stopped_opening": ids.broken,
+                                "older_without_id_left_alone": ids.skipped_old,
                                 "viewing_changed_last_activity": ids.side_effect,
                                 "sheet_receiver_needs_update": ids.receiver_too_old}})
     return report
