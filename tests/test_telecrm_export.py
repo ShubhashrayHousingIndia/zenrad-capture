@@ -93,7 +93,8 @@ class ReadyNoticeTests(unittest.TestCase):
     def setUp(self):
         from playwright.sync_api import Route
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "export.csv"
-        self.fetch = self.enterContext(patch.object(export, "fetch_report"))
+        self.fetch = self.enterContext(patch.object(export, "fetch_report", wraps=export.fetch_report))
+        self.enterContext(patch.object(export, "HTTPSConnection")).return_value.getresponse.return_value = response()
         self.route_fetch = self.enterContext(patch.object(Route, "fetch"))
         self.enterContext(patch.object(export, "DOWNLOAD_WAIT_MS", 3000))
         context = self.browser.new_context(offline=True, service_workers="block")
@@ -106,9 +107,35 @@ class ReadyNoticeTests(unittest.TestCase):
         self.page.set_content(html)
         export.save_ready_file(self.page, self.page.get_by_text("Download File"), str(self.path))
 
+    def test_new_notice_above_existing_link(self):
+        self.page.set_content(f"""
+            <button onclick="document.querySelector('section').hidden=false">Download</button>
+            <section hidden><a href="{REPORT}">Download File</a></section>
+            <a href="{BUCKET}/older.csv">Download File</a>
+        """)
+        with patch.object(self.page, "wait_for_timeout"):
+            path = export.download(self.page, str(self.path.parent))
+        self.fetch.assert_called_once_with(REPORT, str(self.path))
+        self.assertEqual(export.read_csv(path), (["Category", "Count"], [["Example", "2"]]))
+
+    def test_ambiguous_notices_do_not_download_anything(self):
+        self.page.set_content(f"""
+            <button onclick="document.querySelector('section').hidden=false">Download</button>
+            <section hidden><a href="{REPORT}">Download File</a><a href="{BUCKET}/other.csv">Download File</a></section>
+        """)
+        with patch.object(self.page, "wait_for_timeout"), self.assertRaisesRegex(Stop, "more than one"):
+            export.download(self.page, str(self.path.parent))
+        self.fetch.assert_not_called()
+
     def test_direct_link(self):
         self.click(f'<a href="{REPORT}" target="_blank"><span>Download File</span></a>')
         self.fetch.assert_called_once_with(REPORT, str(self.path))
+        self.route_fetch.assert_not_called()
+
+    def test_unapproved_link_is_not_clicked(self):
+        with self.assertRaisesRegex(Stop, "unapproved"):
+            self.click('<a href="https://example.invalid/file.csv">Download File</a>')
+        self.fetch.assert_not_called()
         self.route_fetch.assert_not_called()
 
     def test_popup_link(self):

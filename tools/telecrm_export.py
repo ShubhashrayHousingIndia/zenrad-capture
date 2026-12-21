@@ -39,6 +39,7 @@ DOWNLOAD_WAIT_MS = 180_000  # once "Download File" is clicked
 READY_WAIT_S = 900          # TeleCRM queues the export; wait up to 15 minutes for "Download Ready"
 MAX_CELL = 49_000          # Google Sheets allows 50,000 characters per cell
 REPORT_HOST = "telecrm-reports.s3.ap-south-1.amazonaws.com"
+IN_PAGE_FILES = ("blob:" + ORIGIN + "/", "data:")
 MAX_REPORT_BYTES = 512 * 1024 * 1024
 UNEXPECTED_SOURCE = "the export download used an unapproved address"
 NOT_CSV = "the export is not a CSV file"
@@ -127,7 +128,7 @@ def open_setup(page, setup: str) -> None:
 def save_ready_file(page, link, path: str) -> None:
     """A ready notice can link directly to a file, open a new tab, or start a browser download."""
     href = link.evaluate("el => el.closest('a[href]')?.href")
-    if href and href.startswith(("https:", "http:")) and download_host(href) == REPORT_HOST:
+    if href and not href.startswith(IN_PAGE_FILES) and download_host(href) == REPORT_HOST:
         fetch_report(href, path)
         return
 
@@ -185,7 +186,7 @@ def save_ready_file(page, link, path: str) -> None:
         raise Stop("no file arrived after clicking Download File")
     file = downloads[0]
     try:
-        if not file.url.startswith(("blob:" + ORIGIN + "/", "data:")):
+        if not file.url.startswith(IN_PAGE_FILES):
             download_host(file.url)
         if not file.suggested_filename.lower().endswith(".csv"):
             raise Stop(NOT_CSV)
@@ -203,22 +204,26 @@ def download(page, tmpdir: str) -> str:
     vis = [i for i in range(min(btn.count(), 5)) if btn.nth(i).is_visible()]
     if not vis:
         raise Stop("no Download button on this export panel")
-    ready = page.get_by_text(re.compile(r"^\s*Download File\s*$"))
-    before = sum(1 for i in range(min(ready.count(), 10)) if ready.nth(i).is_visible())
+    ready = page.get_by_text(re.compile(r"^\s*Download File\s*$")).filter(visible=True)
+    # Identify the new notice by its element, not its position. Old notices may move or disappear.
+    before = ready.element_handles()
+    if len(before) >= 10:
+        raise Stop("too many previous download notices")
     btn.nth(vis[0]).click(timeout=10000)
-    link = None
     for _ in range(READY_WAIT_S // 10):
         page.wait_for_timeout(10000)
         check_page(page)
-        shown = [i for i in range(min(ready.count(), 10)) if ready.nth(i).is_visible()]
-        if len(shown) > before:
-            link = ready.nth(shown[-1])
-            break
-    if link is None:
-        raise Stop("the export was not ready within %d minutes" % (READY_WAIT_S // 60))
-    path = os.path.join(tmpdir, "export.csv")
-    save_ready_file(page, link, path)
-    return path
+        shown = ready.element_handles()
+        if len(shown) > 10:
+            raise Stop("too many download notices")
+        new = [link for link in shown if not link.evaluate("(el, old) => old.includes(el)", before)]
+        if len(new) > 1:
+            raise Stop("more than one new download notice appeared")
+        if new:
+            path = os.path.join(tmpdir, "export.csv")
+            save_ready_file(page, new[0], path)
+            return path
+    raise Stop("the export was not ready within %d minutes" % (READY_WAIT_S // 60))
 
 
 def read_csv(path: str) -> tuple[list[str], list[list[str]]]:
