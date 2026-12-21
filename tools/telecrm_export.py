@@ -161,7 +161,9 @@ def save_ready_file(page, link, path: str) -> None:
             errors.append(exc if isinstance(exc, Stop) else Stop("could not verify the export request"))
             route.abort()
 
-    on_download = downloads.append
+    def on_download(file):
+        downloads.append(file)
+
     page.on("download", on_download)
     page.context.route("**/*", intercept)
     try:
