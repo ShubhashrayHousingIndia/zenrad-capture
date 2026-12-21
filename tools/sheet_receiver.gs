@@ -18,6 +18,13 @@
  *
  * v7 (21 Dec 2026): backfill. A backfill upsert (backfill: true) adds leads new to the Sheet without call-activity
  * rows, so the one-off history load does not flood Zenrad_CallActivity. Changes to leads already there are logged.
+ *
+ * v8 (21 Dec 2026): TeleCRM exports. The export job (tools/telecrm_export.py) sends each saved TeleCRM export whole,
+ * every column as exported (the owner chose this, CRM Note included), with export_begin / export_rows /
+ * export_commit. They go to a separate spreadsheet, "Zenrad TeleCRM exports" (made on first use; its id is kept in the
+ * Script Property EXPORT_SHEET_ID), one tab per export. Rows are written to a loading tab and swapped in only when all
+ * have arrived. Cells are stored as plain text exactly as exported; a value that starts with "=" gets a leading
+ * apostrophe so it can never run as a formula. The "_exports" tab lists each copy (tab, rows, columns, times).
  */
 
 const TAB = 'Zenrad_Leads';
@@ -62,6 +69,9 @@ function doPost(e) {
         keys.forEach((k, i) => { if (want.has(k[0]) && vals[i][0]) ids[k[0]] = vals[i][0]; });
       }
       return reply({ok: true, ids: ids});
+    }
+    if (body.action === 'export_begin' || body.action === 'export_rows' || body.action === 'export_commit') {
+      return reply(exportAction(body));
     }
     if (body.action !== 'upsert') return reply({ok: false, error: 'unknown action'});
     if (JSON.stringify(body.columns) !== JSON.stringify(COLUMNS)) return reply({ok: false, error: 'column list changed'});
@@ -128,6 +138,87 @@ function doPost(e) {
   } catch (err) {
     return reply({ok: false, error: 'receiver error'});
   }
+}
+
+const EXPORT_BOOK_NAME = 'Zenrad TeleCRM exports';
+const EXPORT_TABS = ['Leads export', 'Calls SIM export', 'Calls CallerDesk export', 'User notes export'];
+const EXPORT_MAX_ROWS_PER_CALL = 5000;
+
+function exportBook() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('EXPORT_SHEET_ID');
+  if (id) return SpreadsheetApp.openById(id);
+  const book = SpreadsheetApp.create(EXPORT_BOOK_NAME);
+  props.setProperty('EXPORT_SHEET_ID', book.getId());
+  return book;
+}
+
+function exportAction(body) {
+  const tab = String(body.tab || '');
+  if (EXPORT_TABS.indexOf(tab) < 0) return {ok: false, error: 'unknown export tab'};
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const book = exportBook();
+    const loadingName = tab + ' (loading)';
+    if (body.action === 'export_begin') {
+      const header = Array.isArray(body.header) ? body.header.map(textCell) : [];
+      if (!header.length || header.length > 300) return {ok: false, error: 'bad header'};
+      const old = book.getSheetByName(loadingName);
+      if (old) book.deleteSheet(old);
+      const sheet = book.insertSheet(loadingName);
+      ensureCols(sheet, header.length);
+      sheet.getRange(1, 1, 1, header.length).setNumberFormat('@').setValues([header]).setFontWeight('bold');
+      sheet.setFrozenRows(1);
+      return {ok: true};
+    }
+    const sheet = book.getSheetByName(loadingName);
+    if (!sheet) return {ok: false, error: 'export not started'};
+    const width = sheet.getLastColumn();
+    if (body.action === 'export_rows') {
+      const rows = Array.isArray(body.rows) ? body.rows : [];
+      const start = Number(body.start);
+      if (!rows.length || rows.length > EXPORT_MAX_ROWS_PER_CALL || !(start >= 0)) return {ok: false, error: 'bad rows'};
+      const values = rows.map(r => {
+        const row = (Array.isArray(r) ? r : []).slice(0, width).map(textCell);
+        while (row.length < width) row.push('');
+        return row;
+      });
+      ensureRows(sheet, start + 1 + values.length);
+      sheet.getRange(start + 2, 1, values.length, width).setNumberFormat('@').setValues(values);
+      return {ok: true};
+    }
+    // export_commit: swap the loading tab in only when every row has arrived
+    const got = sheet.getLastRow() - 1;
+    if (got !== Number(body.rows)) return {ok: false, error: 'row count differs: ' + got};
+    const current = book.getSheetByName(tab);
+    if (current) book.deleteSheet(current);
+    sheet.setName(tab);
+    let log = book.getSheetByName('_exports');
+    if (!log) {
+      log = book.insertSheet('_exports');
+      log.getRange(1, 1, 1, 5).setValues([['tab', 'rows', 'columns', 'exported_at', 'copied_at']]).setFontWeight('bold');
+    }
+    ensureRows(log, log.getLastRow() + 1);
+    log.getRange(log.getLastRow() + 1, 1, 1, 5).setNumberFormat('@')
+      .setValues([[tab, String(got), String(width), String(body.exported_at || '').slice(0, 40), new Date().toISOString()]]);
+    const first = book.getSheetByName('Sheet1');
+    if (first && book.getSheets().length > 1 && first.getLastRow() === 0) book.deleteSheet(first);
+    return {ok: true, rows: got};
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// Exactly as exported, as text; only a leading "=" is escaped so a cell can never become a formula.
+function textCell(v) {
+  const s = v === undefined || v === null ? '' : String(v).slice(0, 49000);
+  return s.charAt(0) === '=' ? "'" + s : s;
+}
+
+function ensureCols(sheet, upTo) {
+  const max = sheet.getMaxColumns();
+  if (upTo > max) sheet.insertColumnsAfter(max, upTo - max);
 }
 
 function doGet() {

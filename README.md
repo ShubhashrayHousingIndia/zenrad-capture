@@ -31,6 +31,14 @@ the report says `page_size_back_to_20`. It shares the capture's queue, so the 30
 2.5 hours). Leads new to the Sheet add no call-activity rows; changes to leads already there are logged. It needs
 receiver v7 or later.
 
+## TeleCRM exports (receiver v8)
+
+`tools/telecrm_export.py` (workflow TeleCRM export) opens TeleCRM's saved export setups as a person would (All Leads >
+Actions > Export Leads / Activity Report), downloads each file and writes it whole, every column as exported, to its own
+tab in a separate Google Sheet, "Zenrad TeleCRM exports", which the receiver makes on first use. A tab is replaced only
+when the whole file has arrived. The file is deleted from the runner at once; the log shows counts only, and each export
+run deletes the logs of earlier export runs. Activity exports run every night, all exports every Sunday night.
+
 ## Safety
 
 - No passwords, keys, phone numbers or emails are stored. The login and the Sheet secret come from GitHub secrets.
