@@ -1,23 +1,27 @@
-"""Copy TeleCRM's saved exports into the owner's Google Sheet, every column as exported.
+"""Copy TeleCRM's saved exports into the owner's Google Drive and Google Sheet, every column as exported.
 
 Approved by the owner on 21 Dec 2026: the saved export setups in TeleCRM (All Leads > Actions > Export Leads /
-Activity Report) are downloaded as a person would, and each file is written whole, every column, to its own tab in a
-separate Google Sheet through the Sheet receiver. The owner chose to keep every column, including CRM Note, in that
-Sheet. Nothing from the files is written to this repository, printed or logged: the run reports counts only. The
-downloaded file lives only on the temporary runner and is deleted before the run ends.
+Activity Report) are downloaded as a person would. Through the Sheet receiver, each complete file is saved as a zip in a
+folder of the owner's Google Drive, and then its rows of the last 90 days, every column, replace its tab in a separate
+Google Sheet (22 Dec 2026). The owner chose to keep every column, including CRM Note, in both. Nothing from the files is
+written to this repository, printed or logged: the run reports counts only. The downloaded file lives only on the
+temporary runner and is deleted before the run ends.
 
 Same controls as the capture, with one download-only exception: the approved TeleCRM reports bucket.
 """
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
 import io
 import json
 import os
 import re
 import sys
 import tempfile
-from datetime import datetime
+import zipfile
+from datetime import datetime, timedelta
 from http.client import HTTPException, HTTPSConnection
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -34,7 +38,7 @@ EXPORTS = {
 }
 # TeleCRM names every activity file just "Report download-<date time>", so check the columns before a file may replace a tab.
 MUST_HAVE = {
-    "leads": {"Lead id", "Name", "Created On", "Status"},
+    "leads": {"Lead id", "Name", "Created On", "Last Activity On", "Status"},
     "calls_sim": {"Lead id", "Call Start Time", "Caller name"},
     "calls_cdesk": {"Lead id", "Caller", "Call Type", "Action Created At"},
     "notes": {"Lead id", "User Note"},
@@ -45,10 +49,19 @@ ALL_TIME = "All"
 RANGE_LABEL = re.compile(r"^\s*(All|Today|Yesterday|Last 7 Days|Custom)\s*$")
 HISTORY_COLUMN = {"calls_sim": "Call Start Time", "calls_cdesk": "Action Created At", "notes": "Action Created At"}
 MIN_HISTORY_DAYS = 90
+# A spreadsheet has a cell limit and TeleCRM's history only grows. So the complete file is saved in the owner's Drive, and
+# the Sheet keeps the rows of the last 90 days (the owner's choice, 22 Dec 2026): for leads, activity or creation. The
+# cell caps hold however busy it gets: 3.9 million in all, and at most 6.5 million while a new leads tab loads.
+KEEP_DAYS = 90
+RECENT_BY = {"leads": ("Last Activity On", "Created On"), **{key: (col,) for key, col in HISTORY_COLUMN.items()}}
+TAB_CELLS = {"leads": 2_600_000, "calls_sim": 900_000, "calls_cdesk": 200_000, "notes": 200_000}
+PART_BYTES = 8 * 1024 * 1024  # a larger zip is saved in parts, which also keeps each file easy to copy elsewhere
+MAX_PARTS = 50
+NOT_SET_UP = (": unknown action", ": archive not set up: run setupArchive")  # receiver older than v10, or no Drive yet
 NOTICE_WORD = {"Export Leads": "Leads", "Activity Report": "Report"}  # "Your Leads download (...) is ready for download"
 GROUPS = {"all": list(EXPORTS), "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
 CHUNK_ROWS = 2000          # rows per call to the Sheet receiver
-MAX_ROWS = 400_000         # refuse anything larger than this per file
+MAX_ROWS = 5_000_000       # refuse anything larger than this per file
 DOWNLOAD_WAIT_MS = 180_000  # once "Download File" is clicked
 READY_WAIT_S = 900          # TeleCRM queues the export; wait up to 15 minutes for "Download Ready"
 MAX_CELL = 49_000          # Google Sheets allows 50,000 characters per cell
@@ -182,14 +195,87 @@ def choose_all_history(page) -> None:
         raise Stop("the export date range did not change to '%s'" % ALL_TIME)
 
 
+def day_of(text: str):
+    try:
+        return datetime.strptime(text[:10], "%d/%m/%Y").date()
+    except ValueError:
+        return None
+
+
+def recent_rows(key: str, header: list[str], body: list[list[str]], now: datetime) -> tuple[list[list[str]], bool]:
+    """The rows of the last KEEP_DAYS days in their own order, and whether the tab's cell cap cut them further (to the
+    newest). A row without a readable date is kept; if many have none, something changed and nothing may be dropped."""
+    cols = [header.index(name) for name in RECENT_BY[key]]
+    start, kept, unread = now.date() - timedelta(days=KEEP_DAYS), [], 0
+    for n, row in enumerate(body):
+        newest = max((d for d in (day_of(row[c]) for c in cols) if d), default=None)
+        unread += newest is None
+        if newest is None or newest >= start:
+            kept.append((newest or now.date(), n))
+    if unread > len(body) * 0.05:
+        raise Stop("the export dates could not be read; the tab was not touched")
+    if not kept:
+        raise Stop("the export has no rows from the last %d days; the tab was not touched" % KEEP_DAYS)
+    most = TAB_CELLS[key] // len(header)
+    capped = len(kept) > most
+    if capped:
+        kept = sorted(sorted(kept, key=lambda k: (-k[0].toordinal(), k[1]))[:most], key=lambda k: k[1])
+    return [body[n] for _, n in kept], capped
+
+
+def zipped(name: str, content: bytes) -> bytes:
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        z.writestr(name + ".csv", content)
+    return packed.getvalue()
+
+
+def zip_parts(name: str, path: str) -> list[bytes]:
+    """The export as one zip, byte for byte as downloaded, or when that is large, as several zips that each hold a share
+    of the rows under the same header."""
+    with open(path, "rb") as fh:
+        content = fh.read()
+    whole = zipped(name, content)
+    if len(whole) <= PART_BYTES:
+        return [whole]
+    rows = list(csv.reader(io.StringIO(content.decode("utf-8-sig"), newline="")))
+    count = len(whole) * 4 // (PART_BYTES * 3) + 1  # aim at three quarters of the limit
+    share = -(-(len(rows) - 1) // count)
+    parts = []
+    for start in range(1, len(rows), share):
+        text = io.StringIO(newline="")
+        csv.writer(text).writerows([rows[0]] + rows[start:start + share])
+        parts.append(zipped("%s part %d" % (name, len(parts) + 1), text.getvalue().encode("utf-8-sig")))
+    if len(parts) > MAX_PARTS or max(map(len, parts)) > 2 * PART_BYTES:
+        raise Stop("the export file is too large to save; the tab was not touched")
+    return parts
+
+
+def save_file(url: str, secret: str, tab: str, path: str, rows: int, now: datetime):
+    """Save the complete export, zipped, in the owner's Drive through the receiver, which reads it back and compares it.
+    Returns the file's name, or None when the receiver cannot save files yet: then nothing may be left out of the Sheet."""
+    month = now.strftime("%Y-%m")
+    parts, names = zip_parts("%s %s" % (tab, month), path), []
+    for n, data in enumerate(parts, 1):
+        try:
+            res = call_receiver(url, secret, {"action": "archive_file", "tab": tab, "month": month, "rows": rows,
+                                              "part": n, "parts": len(parts),
+                                              "md5": hashlib.md5(data, usedforsecurity=False).hexdigest(),
+                                              "data": base64.b64encode(data).decode("ascii")})
+        except Stop as e:
+            if n == 1 and str(e).endswith(NOT_SET_UP):
+                return None
+            raise
+        if res.get("bytes") != len(data) or not res.get("name"):
+            raise Stop("the export file could not be verified in Drive; the tab was not touched")
+        names.append(str(res["name"]))
+    return names[0] if len(names) == 1 else "%s to part %d" % (names[0], len(names))
+
+
 def check_history(key: str, header: list[str], body: list[list[str]], now: datetime) -> str:
     """The oldest day in an activity file. A file that covers only recent days must not replace the full history."""
-    col, days = header.index(HISTORY_COLUMN[key]), []
-    for row in body:
-        try:
-            days.append(datetime.strptime(row[col][:10], "%d/%m/%Y").date())
-        except ValueError:
-            pass
+    col = header.index(HISTORY_COLUMN[key])
+    days = [d for d in (day_of(row[col]) for row in body) if d]
     if not days or len(days) < len(body) * 0.95:
         raise Stop("the export dates could not be read; the tab was not touched")
     if (now.date() - min(days)).days < MIN_HISTORY_DAYS:
@@ -356,12 +442,29 @@ def read_csv(path: str) -> tuple[list[str], list[list[str]]]:
     return header, body
 
 
-def send(url: str, secret: str, tab: str, header: list[str], body: list[list[str]], exported_at: str) -> dict:
+def send(url: str, secret: str, tab: str, header: list[str], body: list[list[str]], exported_at: str, **about) -> dict:
     call_receiver(url, secret, {"action": "export_begin", "tab": tab, "header": header})
     for i in range(0, len(body), CHUNK_ROWS):
         call_receiver(url, secret, {"action": "export_rows", "tab": tab, "start": i, "rows": body[i:i + CHUNK_ROWS]})
     return call_receiver(url, secret, {"action": "export_commit", "tab": tab, "rows": len(body),
-                                       "columns": len(header), "exported_at": exported_at})
+                                       "columns": len(header), "exported_at": exported_at, **about})
+
+
+def deliver(key: str, path: str, url: str, secret: str, now: datetime) -> dict:
+    """Check one downloaded export, save the complete file, and only then replace its tab with the recent rows."""
+    tab = EXPORTS[key][2]
+    header, body = read_csv(path)
+    if not MUST_HAVE[key] <= set(header):
+        raise Stop("the export file does not have the columns of '%s'; its tab was not touched" % tab)
+    oldest = check_history(key, header, body, now) if key in HISTORY_COLUMN else None
+    saved = save_file(url, secret, tab, path, len(body), now)
+    rows, capped = recent_rows(key, header, body, now) if saved else (body, False)
+    note = ("whole export, no file saved" if not saved else
+            "size cap reached: only the newest rows" if capped else "last %d days" % KEEP_DAYS)
+    res = send(url, secret, tab, header, rows, now.isoformat(timespec="seconds"),
+               full_rows=len(body), file=saved or "", note=note)
+    return {"result": "copied", "rows": len(rows), "columns": len(header), "sheet_rows": res.get("rows"),
+            "rows_in_file": len(body), "saved_file": saved, "note": note, **({"file_from_day": oldest} if oldest else {})}
 
 
 def run(which: list[str]) -> dict:
@@ -382,7 +485,7 @@ def run(which: list[str]) -> dict:
             sign_in_once(page, user, password)
             del user, password
             for key in which:
-                item, setup, tab = EXPORTS[key]
+                item, setup, _ = EXPORTS[key]
                 if key != which[0]:
                     reload_leads(page)
                 open_leads(page)
@@ -399,18 +502,9 @@ def run(which: list[str]) -> dict:
                         continue
                     raise
                 try:
-                    header, body = read_csv(path)
+                    report["exports"][key] = deliver(key, path, url, secret, datetime.now(IST))
                 finally:
                     os.remove(path)  # the file never outlives this step
-                if not MUST_HAVE[key] <= set(header):
-                    raise Stop("the export file does not have the columns of '%s'; its tab was not touched" % tab)
-                now = datetime.now(IST)
-                oldest = check_history(key, header, body, now) if key in HISTORY_COLUMN else None
-                exported_at = now.isoformat(timespec="seconds")
-                res = send(url, secret, tab, header, body, exported_at)
-                report["exports"][key] = {"result": "copied", "rows": len(body), "columns": len(header),
-                                          "sheet_rows": res.get("rows"), **({"from_day": oldest} if oldest else {})}
-                del header, body
                 page.keyboard.press("Escape")
                 pause(page, 3, 5)
         finally:
