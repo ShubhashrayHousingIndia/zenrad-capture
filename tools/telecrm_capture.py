@@ -86,8 +86,13 @@ NEW_LEAD_WINDOW = timedelta(hours=3)  # only leads created this recently are eve
 FIRST_RUN_WINDOW = timedelta(hours=24)
 
 
+# A between-pass reload that does not re-apply the saved view: the start-of-run check already confirmed the view this
+# run, so a miss here is a slow/flaky reload, not a changed page. Transient, so the next run retries (see TRANSIENT).
+RELOAD_STOP = "the view did not go back to its saved columns after reload"
+
 # Stops that can clear by themselves; every other stop switches the schedule off until a person turns it back on.
-TRANSIENT = ("could not reach the Sheet receiver", "the Sheet receiver did not answer", "could not read robots.txt")
+TRANSIENT = ("could not reach the Sheet receiver", "the Sheet receiver did not answer", "could not read robots.txt",
+             RELOAD_STOP)
 
 
 RUN_NOTES: dict = {}  # facts the report must show even when a run stops (e.g. whether the page size was put back)
@@ -279,6 +284,24 @@ def open_leads(page) -> None:
     headers = [header_base(h) for h in page.evaluate(HEADERS_JS)]
     if headers != SAVED_COLUMNS:
         raise Stop("the All Leads view has different columns than expected (page changed)")
+
+
+def back_to_saved_view(page) -> None:
+    """Between passes, return to the saved columns. Reload, and if the view is slow to redraw or does not
+    re-apply, reload once more before giving up. A final miss is treated as transient: the page was not ready
+    this run, so the next scheduled run retries instead of the schedule switching off."""
+    if LEAD_ID_RX.search(urlsplit(page.url).path):  # never reload while a lead is open
+        page.go_back(timeout=20000)
+        pause(page, 2, 3)
+    for _ in range(2):
+        page.reload(wait_until="domcontentloaded", timeout=45000)
+        pause(page, 6, 8)
+        check_page(page)
+        for _ in range(10):  # a slow reload can draw the columns late: wait up to ~20 s more, then decide
+            if [header_base(h) for h in page.evaluate(HEADERS_JS)] == SAVED_COLUMNS:
+                return
+            page.wait_for_timeout(2000)
+    raise Stop(RELOAD_STOP)
 
 
 def set_columns(page, untick: list[str], tick: list[str], expected: list[str]) -> None:
@@ -616,18 +639,7 @@ def run() -> dict:
                           max_opens, started - NEW_LEAD_WINDOW)
             rows_a, pages_a, done_a = read_pass(page, cols_a, since, max_pages, ids)
 
-            if LEAD_ID_RX.search(urlsplit(page.url).path):  # never reload while a lead is open
-                page.go_back(timeout=20000)
-                pause(page, 2, 3)
-            page.reload(wait_until="domcontentloaded", timeout=45000)  # back to the saved view
-            pause(page, 6, 8)
-            check_page(page)
-            for _ in range(10):  # a slow reload can draw the columns late: wait up to ~20 s more, then decide
-                if [header_base(h) for h in page.evaluate(HEADERS_JS)] == SAVED_COLUMNS:
-                    break
-                page.wait_for_timeout(2000)
-            else:
-                raise Stop("the view did not go back to its saved columns after reload")
+            back_to_saved_view(page)
             cols_b = [c for c in SAVED_COLUMNS if c not in PASS_B_UNTICK] + PASS_B_TICK
             set_columns(page, PASS_B_UNTICK, PASS_B_TICK, cols_b)
             sort_newest_first(page)
