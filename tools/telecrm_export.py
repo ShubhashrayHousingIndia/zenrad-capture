@@ -35,7 +35,8 @@ EXPORTS = {
 GROUPS = {"all": list(EXPORTS), "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
 CHUNK_ROWS = 2000          # rows per call to the Sheet receiver
 MAX_ROWS = 400_000         # refuse anything larger than this per file
-DOWNLOAD_WAIT_MS = 240_000  # TeleCRM builds the file before the download starts
+DOWNLOAD_WAIT_MS = 180_000  # once "Download File" is clicked
+READY_WAIT_S = 900          # TeleCRM queues the export; wait up to 15 minutes for "Download Ready"
 MAX_CELL = 49_000          # Google Sheets allows 50,000 characters per cell
 
 
@@ -67,7 +68,9 @@ def open_setup(page, setup: str) -> None:
 
 
 def download(page, tmpdir: str) -> str:
-    """Press Download once and save the file to the runner's temporary folder. Only same-site or in-page downloads."""
+    """Press Download once. TeleCRM queues the export ("Leads download in Progress ... in queue"), then shows a notice
+    "Download Ready ... Download File" (seen 21 Dec 2026, after about 80 s). Wait for that new notice, within a bound,
+    click its "Download File" link and save the file to the runner's temporary folder. Only same-site or in-page files."""
     btn = page.get_by_role("button", name=re.compile(r"^\s*download\s*$", re.I))
     vis = [i for i in range(min(btn.count(), 5)) if btn.nth(i).is_visible()]
     if not vis:
@@ -77,8 +80,21 @@ def download(page, tmpdir: str) -> str:
             .map(e => (e.innerText || e.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 30))
             .filter(x => x && !/\\d{3}/.test(x)))].slice(-12)""")
         raise Stop("no Download button on this export panel (buttons: %s)" % ", ".join(labels))
+    ready = page.get_by_text(re.compile(r"^\s*Download File\s*$"))
+    before = sum(1 for i in range(min(ready.count(), 10)) if ready.nth(i).is_visible())
+    btn.nth(vis[0]).click(timeout=10000)
+    link = None
+    for _ in range(READY_WAIT_S // 10):
+        page.wait_for_timeout(10000)
+        check_page(page)
+        shown = [i for i in range(min(ready.count(), 10)) if ready.nth(i).is_visible()]
+        if len(shown) > before:
+            link = ready.nth(shown[-1])
+            break
+    if link is None:
+        raise Stop("the export was not ready within %d minutes" % (READY_WAIT_S // 60))
     with page.expect_download(timeout=DOWNLOAD_WAIT_MS) as info:
-        btn.nth(vis[0]).click(timeout=10000)
+        link.click(timeout=10000)
     d = info.value
     host = urlsplit(d.url).hostname
     if urlsplit(d.url).scheme not in ("blob", "data") and host not in ALLOWED_HOSTS:
@@ -141,7 +157,7 @@ def run(which: list[str]) -> dict:
                     open_setup(page, setup)
                     path = download(page, tmpdir)
                 except Stop as e:
-                    if str(e).startswith(("no Download button", "the saved export setup", "the export is not")):
+                    if str(e).startswith(("no Download button", "the saved export setup", "the export is not", "the export was not ready")):
                         report["exports"][key] = {"result": "skipped: " + str(e)}  # look at it with the owner's yes
                         page.keyboard.press("Escape")
                         continue
