@@ -31,13 +31,30 @@ the report says `page_size_back_to_20`. It shares the capture's queue, so the 30
 2.5 hours). Leads new to the Sheet add no call-activity rows; changes to leads already there are logged. It needs
 receiver v7 or later.
 
-## TeleCRM exports (receiver v8)
+## TeleCRM exports (receiver v10)
 
 `tools/telecrm_export.py` (workflow TeleCRM export) opens TeleCRM's saved export setups as a person would (All Leads >
-Actions > Export Leads / Activity Report), downloads each file and writes it whole, every column as exported, to its own
-tab in a separate Google Sheet, "Zenrad TeleCRM exports", which the receiver makes on first use. A tab is replaced only
-when the whole file has arrived. The file is deleted from the runner at once; the log shows counts only, and each export
-run deletes the logs of earlier export runs. When enabled, activity exports run every night, all exports every Sunday night.
+Actions > Export Leads / Activity Report) and downloads each file, every column as exported. Then, for each file:
+
+1. The complete file is saved as a zip in the folder "Zenrad TeleCRM archive" in the owner's Google Drive, read back and
+   compared. There is one file per export and month: a newer copy replaces the older one of the same month, which goes
+   to the Drive bin. A zip over 8 MB is saved in numbered parts. A file with less than 90% of the rows of the last saved
+   one is refused.
+2. Only after that, the rows of the last 90 days (leads: active or created in that time) replace the export's tab in a
+   separate Google Sheet, "Zenrad TeleCRM exports".
+3. With the leads export, every Sunday: the lead IDs in `Zenrad_Leads` are compared with the export. The run report says
+   how many agree and differ. Nothing is corrected by the job.
+
+A spreadsheet has a cell limit and TeleCRM's history only grows, so the history lives in the files, and the Sheet stays
+the same size: each tab has a fixed cell cap, 3.9 million in all. If the last 90 days do not fit, only the newest rows
+are kept. The tab `_exports` lists every copy: its rows, the rows in the full file, the file's name and what was kept.
+If the receiver cannot save files (older than v10, or `setupArchive` was never run), nothing is left out: the whole
+export goes to the Sheet. After a real clean-up in TeleCRM, delete the Script Property `ARCHIVE_ROWS` plus the tab's name
+to accept a much smaller file.
+
+A tab is replaced only when all its rows have arrived. The file is deleted from the runner at once; the log shows counts
+only, and each export run deletes the logs of earlier export runs. When enabled, activity exports run every night, all
+exports every Sunday night.
 
 Only the export job can retrieve a ready CSV from `https://telecrm-reports.s3.ap-south-1.amazonaws.com`.
 It uses the download link from TeleCRM, including links opened in a new tab, without sending browser cookies or login
@@ -59,7 +76,7 @@ access-denied or rate-limit stop during an export switches off the 30-minute cap
 
 - The login and the Sheet secret come from GitHub secrets. Neither is logged.
 - Lead capture and backfill exclude phone, email and call recordings and filter contact details from names and values.
-  The separate full exports described above retain every column in the owner's export Sheet only.
+  The separate full exports described above retain every column, in the owner's export Sheet and Drive folder only.
 - The run log and summary show counts only, never lead details.
 - A run stops and writes nothing on a CAPTCHA, an OTP, a failed login, access denied, a rate limit, another host or a
   changed page. It never retries a login: it switches the schedule off until a person turns it back on.
@@ -85,5 +102,6 @@ capture > Enable workflow.
 
 ## Updating the receiver
 
-Paste the new `tools/sheet_receiver.gs` into Apps Script and save, then Deploy > Manage deployments > Edit > Version:
-New version > Deploy. The URL stays the same.
+Paste the new `tools/sheet_receiver.gs` into Apps Script and save. For v10, choose `setupArchive` in the editor and press
+Run once: it asks for the Google Drive permission and makes the archive folder. Then Deploy > Manage deployments >
+Edit > Version: New version > Deploy. The URL stays the same.
