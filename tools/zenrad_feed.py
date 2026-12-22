@@ -24,6 +24,7 @@ LEAD_FIELDS = ("name", "source", "project", "assignee", "created_at", "status", 
 READ_LEADS, PAGE = 150, 1000       # leads per question; rows per answer (the database's own limit)
 SEND_LEADS, SEND_CALLS = 500, 1500  # rows per import
 CALL_DAYS, MAX_CALL_DAYS = 10, 120  # calls are compared this far back, further when Zenrad has fallen behind
+FIND_LEADS, FIND_MINUTES = 400, 20   # leads without an ID looked up per run; creation minutes per question
 TIMEOUT_S = 60
 
 
@@ -105,6 +106,14 @@ class Zenrad:
                 have[row["id"]] = row
         return have
 
+    def created_in(self, minutes: list[datetime]) -> list[dict]:
+        rows = []
+        for i in range(0, len(minutes), FIND_MINUTES):
+            spans = ",".join("and(created_at.gte.%s,created_at.lt.%s)" % (stamp(m), stamp(m + timedelta(minutes=1)))
+                             for m in minutes[i:i + FIND_MINUTES])
+            rows += self.ask("leads?select=id,name,source,created_at&or=(%s)&limit=%d" % (quote(spans, safe="(),.:"), PAGE)) or []
+        return rows
+
     def projects(self) -> set[str]:
         """Single project names on the newest leads, to tell apart projects that the list shows without a gap."""
         rows = self.ask("leads?select=project&project=not.is.null&project=not.like.*,*&order=created_at.desc&limit=%d" % PAGE)
@@ -137,6 +146,23 @@ class Zenrad:
     def record(self, adapter: str, ok: bool, done: dict, error: str | None = None) -> None:
         self.ask("rpc/record_sync", {"p_adapter": adapter, "p_ok": ok, "p_leads": done["leads"], "p_calls": done["calls"],
                                      "p_error": error})
+
+
+def find_ids(rows: list[dict], zenrad: Zenrad, clean_name, taken: set[str]) -> list[dict]:
+    """Older leads whose TeleCRM ID the Sheet does not know yet (the Sunday export fills it in). It is the lead Zenrad has
+    with the same creation minute, name and source, when there is exactly one. Anything less certain is left alone."""
+    def key(row):
+        moment, name = when(row.get("created_at")), blank(clean_name(blank(row.get("name")))).lower()
+        return (moment.replace(second=0), name, blank(row.get("source")).lower()) if moment and name else None
+    wanted = [(key(row), row) for row in rows[:FIND_LEADS]]
+    minutes = sorted({k[0] for k, _ in wanted if k})
+    owners, asked = {}, {}
+    for old in zenrad.created_in(minutes) if minutes else []:
+        owners.setdefault(key(old), set()).add(old["id"])
+    for k, _ in wanted:
+        asked[k] = asked.get(k, 0) + 1
+    found = [{**row, "id": next(iter(owners[k]))} for k, row in wanted if k and asked[k] == 1 and len(owners.get(k, ())) == 1]
+    return [row for row in found if row["id"] not in taken]
 
 
 def person(text: str) -> str:
@@ -188,7 +214,7 @@ def lead_changes(rows: list[dict], have: dict[str, dict], clean_name, from_list:
             for k in ("source", "project", "assignee", "status", "lost_reason"):
                 if new[k] == blank(old.get(k)):
                     new[k] = ""
-            if new["name"] == blank(clean_name(old.get("name") or "")):
+            if new["name"] == blank(old.get("name")):  # the name as stored: an older one may still hold a phone number
                 new["name"] = ""
             if old.get("created_at") and (from_list or new["created_at"] == stamp(when(old["created_at"]))):
                 new["created_at"] = ""
@@ -288,6 +314,9 @@ def feed(adapter: str, work) -> dict:
 def feed_leads(adapter: str, rows: list[dict], clean_name, from_list: bool = False) -> dict:
     def work(zenrad: Zenrad):
         usable = {row["id"]: row for row in rows if LEAD_ID.fullmatch(row.get("id") or "")}
+        no_id = [row for row in rows if not LEAD_ID.fullmatch(row.get("id") or "")]
+        found = find_ids(no_id, zenrad, clean_name, set(usable)) if from_list and no_id else []
+        usable.update((row["id"], row) for row in found)
         have = zenrad.leads(list(usable))
         leads = as_exported(list(usable.values()), have, zenrad.projects) if from_list else list(usable.values())
         done = zenrad.send(lead_changes(leads, have, clean_name, from_list), [])
@@ -295,7 +324,7 @@ def feed_leads(adapter: str, rows: list[dict], clean_name, from_list: bool = Fal
         for i in range(0, len(marks), SEND_LEADS):
             done["leads"] += int(zenrad.ask("rpc/mark_first_call_seen", {"p_marks": marks[i:i + SEND_LEADS]}) or 0)
         return done, {"leads_new_to_zenrad": len(usable) - len(have), "first_calls_marked": len(marks),
-                      "without_telecrm_id": len(rows) - len(usable)}
+                      "without_telecrm_id": len(no_id) - len(found), "found_by_name_and_minute": len(found)}
     return feed(adapter, work)
 
 

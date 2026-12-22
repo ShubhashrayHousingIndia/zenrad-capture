@@ -35,6 +35,9 @@ class FakeZenrad:
             return [{"id": 1}]
         if path.startswith("leads?select=project"):
             return [{"project": x["project"]} for x in self.leads.values() if "," not in (x.get("project") or ",")]
+        if path.startswith("leads?select=id,name,source,created_at&or="):
+            spans = re.findall(r"gte\.([^,]+),created_at\.lt\.([^)]+)\)", query)
+            return [x for x in self.leads.values() if any(a <= feed.stamp(feed.when(x["created_at"])) < b for a, b in spans)]
         if path.startswith("leads"):
             ids = re.search(r"in\.\((.*)\)", query).group(1).split(",")
             return [{**{k: v for k, v in self.leads[i].items() if k != "assignee"},
@@ -138,6 +141,24 @@ class LeadTests(FeedCase):
         db = self.db()
         self.assertEqual(feed.feed_leads("t", [lead("")], capture.clean_name)["without_telecrm_id"], 1)
         self.assertEqual(db.sent("p_leads"), [])
+
+    def test_lead_without_an_id_is_found_when_only_one_fits(self):
+        twins = [stored(B, name="Twin"), stored(C, name="Twin")]
+        db = self.db(leads=[stored(A), *twins])
+        rows = [lead("", status="Lost Not Interested"), lead("", name="Twin", status="Follow-up"), lead("", name="_"),
+                lead("", source="Google"), lead("", created_at="2026-12-20T10:06:00+05:30"), lead("", created_at="")]
+        report = feed.feed_leads("t", rows, capture.clean_name, from_list=True)
+        self.assertEqual(db.sent("p_leads"), [{"id": A, "status": "Lost", "lost_reason": "Not Interested"}])
+        self.assertEqual((report["found_by_name_and_minute"], report["without_telecrm_id"]), (1, 5))
+        for others in ([lead(A)], [lead("")]):  # the same lead is there under its ID, or two rows claim it
+            db = self.db(leads=[stored(A)])
+            self.assertEqual(feed.feed_leads("t", [lead(""), *others], capture.clean_name, from_list=True)["found_by_name_and_minute"], 0)
+        self.assertEqual(feed.feed_leads("t", [lead("")], capture.clean_name)["found_by_name_and_minute"], 0)  # exports have IDs
+
+    def test_a_phone_number_in_a_stored_name_is_taken_out(self):
+        have = {A: stored(A, name="Asha9876543210"), B: stored(B, name="asha12345")}
+        rows = [lead(A, name="Asha9876543210"), lead(B, name="asha12345")]
+        self.assertEqual(feed.lead_changes(rows, have, capture.clean_name, from_list=True), [{"id": A, "name": "Asha"}])
 
     def test_first_call_rules(self):
         have = {A: stored(A), B: stored(B, first_call_at="2026-12-20T05:00:00+00:00")}

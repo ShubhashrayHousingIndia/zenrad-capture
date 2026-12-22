@@ -41,6 +41,9 @@ through Zenrad's own import functions:
 - Every night: the calls from the two call exports. Every Sunday: the leads export, with the exact times, and changes the
   lead list did not show (a reassigned lead without other activity, for example).
 
+An older lead whose TeleCRM ID the Sheet does not know yet is updated only when exactly one lead in Zenrad has the same
+creation minute, name and source; the others wait for the Sunday export.
+
 It asks Zenrad what it has and sends only what is new or different. It never deletes, an empty value never replaces one
 Zenrad has, notes are never sent, and names go without phone numbers and emails. It refuses a database that is not Zenrad.
 A problem there stops nothing else: the report says "not updated" and why, and Zenrad shows that its data is getting old.
