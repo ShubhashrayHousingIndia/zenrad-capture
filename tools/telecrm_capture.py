@@ -601,7 +601,10 @@ def feed_zenrad(url: str, secret: str, records: dict[str, dict]) -> dict:
         return {"result": "not updated", "reason": str(e)}
     rows = [{"id": str(known.get(key) or rec.get("TeleCRM ID") or "").strip().lower(), "name": rec.get("Name"),
              "source": rec.get("Lead Source"), "project": rec.get("Interested Project"), "assignee": rec.get("Assignee"),
-             "created_at": rec.get("Created On"), "status": rec.get("Status"), "first_call": rec.get("First Call")}
+             "created_at": rec.get("Created On"), "status": rec.get("Status"), "first_call": rec.get("First Call"),
+             "lead_type": rec.get("Lead Type"), "campaign": rec.get("Facebook Campaign"), "ad_set": rec.get("Facebook Ad Set Name"),
+             "ad": rec.get("Facebook Ad"), "follow_up_at": rec.get("Next Follow-up On"),
+             "visit_planned_at": rec.get("Site Visit Schedule Date"), "visit_done_at": rec.get("Site Visit Done Date")}
             for key, rec in records.items()]
     return zenrad_feed.feed_leads("telecrm_capture", rows, clean_name, from_list=True)
 

@@ -24,6 +24,9 @@ SITE_KEY = re.compile(r"zf_[\w-]{40,100}")
 LEAD_ID = re.compile(r"[0-9a-f]{24}")
 BLANK = {"", "-", "--", "\u2014", "_", "__empty__"}  # how TeleCRM shows "nothing", in lists and in exports
 LEAD_FIELDS = ("name", "source", "project", "assignee", "created_at", "status", "lost_reason", "status_changed_at")
+# Only Zenrad on Cloudflare has a place for these. The times among them come last.
+MORE_TIMES = ("follow_up_at", "visit_planned_at", "visit_done_at")
+MORE_FIELDS = ("lead_type", "rating", "captures", "campaign", "ad_set", "ad", *MORE_TIMES)
 READ_LEADS, PAGE = 150, 1000       # leads per question; rows per answer (the database's own limit)
 SEND_LEADS, SEND_CALLS = 500, 1500  # rows per import
 CALL_DAYS, MAX_CALL_DAYS = 10, 120  # calls are compared this far back, further when Zenrad has fallen behind
@@ -59,6 +62,7 @@ def stamp(moment: datetime | None) -> str:
 
 class Zenrad:
     """The database on Supabase, through its import functions."""
+    more: tuple[str, ...] = ()  # fields it takes besides LEAD_FIELDS
 
     def __init__(self, url: str, key: str):
         url = url.strip().rstrip("/")
@@ -161,6 +165,7 @@ class Zenrad:
 
 class OnCloudflare(Zenrad):
     """The same on Cloudflare, through Zenrad's own server. Its key can only ask and import: it cannot delete or sign in."""
+    more = MORE_FIELDS
 
     def __init__(self, url: str, key: str):
         url, key = url.strip().rstrip("/"), key.strip()
@@ -256,7 +261,26 @@ def as_exported(rows: list[dict], have: dict[str, dict], projects) -> list[dict]
     return out
 
 
-def lead_changes(rows: list[dict], have: dict[str, dict], clean_name, from_list: bool = False) -> list[dict]:
+def details(row: dict, old: dict | None, more: tuple[str, ...], now: datetime) -> dict:
+    """The extra fields that differ from what Zenrad has. TeleCRM forgets a planned follow-up once its time is over; Zenrad
+    keeps that date, so a missed one can be seen. Only a follow-up that was still to come and is gone was taken away."""
+    out = {}
+    for k in more:
+        new, known = blank(row.get(k))[:200], (old or {}).get(k)
+        if k in MORE_TIMES:
+            new, known = stamp(when(new)), stamp(when(known))
+        elif k in ("rating", "captures") and not re.fullmatch(r"\d{1,3}", new):
+            new = ""
+        if new and new != str("" if known is None else known):
+            out[k] = new
+    planned = when((old or {}).get("follow_up_at"))
+    if "follow_up_at" in more and planned and planned > now and row.get("follow_up_at") == "":
+        out["no_follow_up"] = True
+    return out
+
+
+def lead_changes(rows: list[dict], have: dict[str, dict], clean_name, from_list: bool = False,
+                 more: tuple[str, ...] = (), now: datetime | None = None) -> list[dict]:
     """Whole rows for leads Zenrad does not have; for the others only the fields that differ. An empty value never
     replaces one Zenrad has. The list shows creation times to the minute, so only an export may correct a known one."""
     out = []
@@ -276,7 +300,7 @@ def lead_changes(rows: list[dict], have: dict[str, dict], clean_name, from_list:
                 new["created_at"] = ""
             if new["status_changed_at"] == stamp(when(old.get("status_changed_at"))):
                 new["status_changed_at"] = ""
-        changed = {k: v for k, v in new.items() if v}
+        changed = {k: v for k, v in new.items() if v} | details(row, old, more, now or datetime.now(timezone.utc))
         if len(changed) > 1:
             out.append(changed)
     return out
@@ -379,7 +403,7 @@ def feed_leads(adapter: str, rows: list[dict], clean_name, from_list: bool = Fal
         usable.update((row["id"], row) for row in found)
         have = zenrad.leads(list(usable))
         leads = as_exported(list(usable.values()), have, zenrad.projects) if from_list else list(usable.values())
-        done = zenrad.send(lead_changes(leads, have, clean_name, from_list), [])
+        done = zenrad.send(lead_changes(leads, have, clean_name, from_list, zenrad.more), [])
         marks = first_call_marks(leads, have)
         for i in range(0, len(marks), SEND_LEADS):
             done["leads"] += zenrad.mark(marks[i:i + SEND_LEADS])

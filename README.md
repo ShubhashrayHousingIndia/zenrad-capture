@@ -45,7 +45,9 @@ An older lead whose TeleCRM ID the Sheet does not know yet is updated only when 
 creation minute, name and source; the others wait for the Sunday export.
 
 It asks Zenrad what it has and sends only what is new or different. It never deletes, an empty value never replaces one
-Zenrad has, notes are never sent, and names go without phone numbers and emails. It refuses a database that is not Zenrad.
+Zenrad has, notes are never sent, and names go without phone numbers and emails. The Cloudflare one also gets the lead type, campaign,
+next follow-up and site visit dates (every run), and the rating and how often a lead came in (with the Sunday export: the list does not
+show them). A follow-up date is kept after it has passed; only one that was still to come and is gone in TeleCRM is taken away. It refuses a database that is not Zenrad.
 A problem there stops nothing else: the report says "not updated" and why, and Zenrad shows that its data is getting old.
 To stop the feed, delete its secrets.
 

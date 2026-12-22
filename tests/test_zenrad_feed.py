@@ -332,7 +332,60 @@ class SafetyTests(FeedCase):
             self.assertEqual((str(error.exception), len(seen)), (text, times))
 
 
+class DetailTests(FeedCase):
+    """Lead type, campaign, follow-up and site visits: only for Zenrad on Cloudflare."""
+    HAS = {"lead_type": "Hot", "rating": 4, "captures": 2, "campaign": "Camp A", "ad_set": "Set A", "ad": "Ad A",
+           "follow_up_at": "2026-12-23T04:30:00.000Z", "visit_planned_at": None, "visit_done_at": None}
+    SAME = {"lead_type": "Hot", "rating": "4", "captures": "2", "campaign": " Camp  A", "ad_set": "Set A", "ad": "Ad A",
+            "follow_up_at": "2026-12-23T10:00:00+05:30", "visit_planned_at": "", "visit_done_at": ""}
+
+    def changes(self, row, old):
+        return feed.details({**self.SAME, **row}, None if old is None else {**self.HAS, **old}, feed.MORE_FIELDS, NOW)
+
+    def test_only_what_differs(self):
+        self.assertEqual(self.changes({}, {}), {})
+        self.assertEqual(self.changes({"lead_type": "Cold", "rating": "5", "visit_done_at": "2026-12-21T12:30:00+05:30"}, {}),
+                         {"lead_type": "Cold", "rating": "5", "visit_done_at": "2026-12-21T07:00:00Z"})
+        self.assertEqual(self.changes({}, None)["campaign"], "Camp A")
+
+    def test_blanks_and_nonsense_never_replace_anything(self):
+        empty = {k: "_" for k in feed.MORE_FIELDS}
+        self.assertEqual(self.changes(empty, {}), {})
+        self.assertEqual(self.changes({"rating": "five", "captures": "2.5"}, {}), {})
+        self.assertEqual(feed.details({}, self.HAS, feed.MORE_FIELDS, NOW), {})
+
+    def test_a_follow_up_is_taken_away_only_while_it_was_still_to_come(self):
+        self.assertEqual(self.changes({"follow_up_at": ""}, {}), {"no_follow_up": True})
+        self.assertEqual(self.changes({"follow_up_at": ""}, {"follow_up_at": "2026-12-21T04:30:00.000Z"}), {})  # over: kept, to see a missed one
+        self.assertEqual(self.changes({"follow_up_at": None}, {}), {})  # the list did not show this column
+
+    def test_supabase_is_never_sent_them(self):
+        old, new = FakeZenrad(leads=[stored(A)]), FakeSite(leads=[stored(A, **self.HAS)])
+        with patch.dict(os.environ, {"ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}), \
+                patch.object(feed.Zenrad, "ask", autospec=True, side_effect=lambda z, path, body=None: (new if isinstance(z, feed.OnCloudflare) else old).ask(path, body)):
+            feed.feed_leads("t", [lead(A, **{**self.SAME, "lead_type": "Warm"}), lead(B, **self.SAME)], capture.clean_name, from_list=True)
+        self.assertEqual(new.sent("leads")[0], {"id": A, "lead_type": "Warm"})
+        self.assertEqual((new.sent("leads")[1]["campaign"], len(old.sent("p_leads"))), ("Camp A", 1))
+        self.assertFalse(set(feed.MORE_FIELDS) & set(old.sent("p_leads")[0]))
+
+
 class HookTests(FeedCase):
+    def test_details_come_from_the_list_and_from_the_export(self):
+        site = FakeSite()
+        self.enterContext(patch.dict(os.environ, {"ZENRAD_URL": "", "ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}))
+        self.enterContext(patch.object(feed.Zenrad, "ask", side_effect=site.ask))
+        records = {"k1": {"Name": "Asha", "Status": "Fresh", "Created On": "2026-12-20T10:05:00+05:30", "TeleCRM ID": A, "Lead Type": "Hot",
+                          "Facebook Campaign": "Camp A", "Next Follow-up On": "2026-12-23T10:00:00+05:30", "Site Visit Done Date": ""}}
+        with patch.object(capture, "call_receiver", return_value={"ok": True, "ids": {"k1": A}}):
+            capture.feed_zenrad("url", "secret", records)
+        header = [*export.ZENRAD_LEAD.values(), "Rating", "Capture Frequency", "Next Follow-up On", "Site Visit Done Date"]
+        row = [{"Lead id": A, "Created On": "20/12/2026 10:05:30", "Rating": "3", "Capture Frequency": "_", "Next Follow-up On": "-",
+                "Site Visit Done Date": "21/12/2026 05:40 pm"}.get(col, "") for col in header]
+        self.assertEqual(export.feed_zenrad("leads", header, [row], [row], NOW)["result"], "updated")
+        first, second = site.sent("leads")
+        self.assertEqual({k: first[k] for k in ("lead_type", "campaign", "follow_up_at")}, {"lead_type": "Hot", "campaign": "Camp A", "follow_up_at": "2026-12-23T04:30:00Z"})
+        self.assertEqual((second["rating"], second["visit_done_at"], "captures" in second), ("3", "2026-12-21T12:10:00Z", False))
+
     def test_capture_uses_the_ids_the_sheet_knows(self):
         db = self.db()
         records = {"k1": {"Name": "Asha", "Status": "Fresh", "Lead Source": "Website", "Created On": "2026-12-20T10:05:00+05:30",

@@ -63,6 +63,10 @@ ID_BATCH = 500  # lead keys per question to the receiver
 ZENRAD_LEAD = {"id": "Lead id", "name": "Name", "source": "Lead Source", "project": "Interested Project",
                "assignee": "Assignee name", "created_at": "Created On", "status": "Status", "lost_reason": "Lost Reason",
                "status_changed_at": "Status Last Updated On", "first_call": "First Call"}
+# Sent as well when the export has the column; a missing one does not stop the rest.
+ZENRAD_MORE = {"lead_type": "Lead Type", "rating": "Rating", "captures": "Capture Frequency", "campaign": "Facebook Campaign",
+               "ad_set": "Facebook Ad Set Name", "ad": "Facebook Ad", "follow_up_at": "Next Follow-up On",
+               "visit_planned_at": "Site Visit Schedule Date", "visit_done_at": "Site Visit Done Date"}
 ZENRAD_CALL = {"lead_id": "Lead id", "direction": "Call Type", "duration": "Duration(in sec)", "outcome": "Feedback"}
 ZENRAD_CALLS = {"calls_sim": {**ZENRAD_CALL, "call_time": "Call Start Time", "agent": "Caller name"},
                 "calls_cdesk": {**ZENRAD_CALL, "call_time": "Action Created At", "agent": "Action Created By name"}}
@@ -497,8 +501,10 @@ def feed_zenrad(key: str, header: list[str], body: list[list[str]], recent: list
         return None
     if not set(fields.values()) <= set(header):
         return {"result": "not updated", "reason": "a column Zenrad needs is missing from the export"}
+    if key == "leads":
+        fields = fields | {name: col for name, col in ZENRAD_MORE.items() if col in header}
     at = {name: header.index(col) for name, col in fields.items()}
-    dates = [name for name in ("created_at", "status_changed_at", "first_call", "call_time") if name in at]
+    dates = [name for name in ("created_at", "status_changed_at", "first_call", "call_time", *zenrad_feed.MORE_TIMES) if name in at]
     rows = []
     for row in recent if key == "leads" else body:
         item = {name: row[i] for name, i in at.items()}
