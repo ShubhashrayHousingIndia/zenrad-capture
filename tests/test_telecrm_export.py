@@ -1,9 +1,12 @@
 """Offline checks only: synthetic reports, no TeleCRM login, network download or Sheet writes."""
+import base64
+import hashlib
 import io
 import json
 import shutil
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from datetime import datetime
 from http.client import HTTPResponse
@@ -11,7 +14,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tools import telecrm_export as export
-from telecrm_capture import ALLOWED_HOSTS, ORIGIN, Stop
+from telecrm_capture import ALLOWED_HOSTS, ORIGIN, Stop, lead_key
 
 
 BUCKET = "https://" + export.REPORT_HOST
@@ -130,7 +133,7 @@ class WrongFileTests(unittest.TestCase):
     """A file with another export's columns must never reach the Sheet."""
 
     HEADERS = {
-        "leads": ["Status", "Name", "Created On", "Lead id"],
+        "leads": ["Status", "Name", "Created On", "Last Activity On", "Lead id"],
         "calls_sim": ["Call Start Time", "Call Type", "Duration(in sec)", "Feedback", "Caller name", "Lead id"],
         "calls_cdesk": ["Caller", "Call Type", "Duration(in sec)", "Feedback", "Action Created At", "Lead id"],
         "notes": ["User Note", "Action Created By name", "Action Created At", "Lead id"],
@@ -163,6 +166,158 @@ class HistoryTests(unittest.TestCase):
         for dates in ((), ("Dec 21, 2026",), ("01/05/2026 10:00:00", "")):
             with self.subTest(dates=dates), self.assertRaisesRegex(Stop, "could not be read"):
                 self.check(*dates)
+
+
+class FixedSizeTests(unittest.TestCase):
+    """The complete file is saved and checked first; only then may the tab keep just the recent rows."""
+
+    NOW = datetime(2026, 12, 22, 4, 0)
+    CALLS = ("Lead id,Call Start Time,Caller name\r\na,21/12/2026 10:00:00,X\r\nb,23/09/2026 00:00:01,X\r\n"
+             "c,22/09/2026 23:59:59,X\r\nd,01/05/2026 10:00:00,X\r\n")
+
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "export.csv"
+        self.sent = []
+
+    def deliver(self, text, key="calls_sim", archive=None):
+        """Run the step after the download against a receiver that records what it is sent."""
+        self.path.write_text(text, newline="")
+
+        def receiver(url, secret, payload):
+            self.sent.append(payload)
+            if payload["action"] == "archive_file":
+                if isinstance(archive, str):
+                    raise Stop("the Sheet receiver refused the request: " + archive)
+                return archive or {"ok": True, "name": "saved.zip", "bytes": len(base64.b64decode(payload["data"]))}
+            return {"ok": True, "rows": payload.get("rows")}
+        with patch.object(export, "call_receiver", side_effect=receiver):
+            return export.deliver(key, str(self.path), "url", "secret", self.NOW)
+
+    def actions(self):
+        return [p["action"] for p in self.sent]
+
+    def test_file_is_saved_whole_before_the_tab_is_cut_to_90_days(self):
+        report = self.deliver(self.CALLS)
+        self.assertEqual(self.actions(), ["archive_file", "export_begin", "export_rows", "export_commit"])
+        saved = self.sent[0]
+        data = base64.b64decode(saved["data"])
+        self.assertEqual((saved["tab"], saved["month"], saved["rows"]), ("Calls SIM export", "2026-12", 4))
+        self.assertEqual(saved["md5"], hashlib.md5(data).hexdigest())
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.assertEqual(z.read("Calls SIM export 2026-12.csv").decode(), self.CALLS)
+        self.assertEqual([r[0] for r in self.sent[2]["rows"]], ["a", "b"])  # 90 days back is 23 Sep
+        self.assertEqual((self.sent[3]["rows"], self.sent[3]["full_rows"], self.sent[3]["file"]), (2, 4, "saved.zip"))
+        self.assertEqual((report["rows"], report["rows_in_file"], report["note"]), (2, 4, "last 90 days"))
+
+    def test_a_large_export_is_saved_in_parts_that_add_up(self):
+        header = "Lead id,Call Start Time,Caller name\r\n"
+        lines = ['id%d,%s,"X, ""%d"""\r\n' % (n, "21/12/2026 10:00:00" if n else "01/05/2026 10:00:00", n) for n in range(2000)]
+        with patch.object(export, "PART_BYTES", 4000):
+            report = self.deliver(header + "".join(lines))
+        saved = [p for p in self.sent if p["action"] == "archive_file"]
+        self.assertGreater(len(saved), 2)
+        self.assertEqual([(p["part"], p["parts"], p["rows"]) for p in saved], [(n + 1, len(saved), 2000) for n in range(len(saved))])
+        rows = []
+        for p in saved:
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(p["data"]))) as z:
+                text = z.read(z.namelist()[0]).decode("utf-8-sig")
+            self.assertTrue(text.startswith(header))
+            rows.append(text[len(header):])
+        self.assertEqual("".join(rows), "".join(lines))
+        self.assertEqual(self.actions()[len(saved)], "export_begin")  # the tab waits for the last part
+        self.assertEqual(report["rows"], 1999)
+
+    def test_nothing_is_left_out_when_no_file_can_be_saved(self):
+        for answer in ("unknown action", "archive not set up: run setupArchive"):
+            with self.subTest(answer=answer):
+                self.sent.clear()
+                report = self.deliver(self.CALLS, archive=answer)
+                self.assertEqual(len(self.sent[2]["rows"]), 4)
+                self.assertEqual((report["saved_file"], report["note"]), (None, "whole export, no file saved"))
+
+    def test_a_file_that_did_not_save_correctly_leaves_the_tab_alone(self):
+        for answer in ("the file arrived damaged", "far fewer rows than the last saved file: 4, was 900",
+                       {"ok": True, "name": "saved.zip", "bytes": 1}, {"ok": True}):
+            with self.subTest(answer=answer), self.assertRaises(Stop) as error:
+                self.sent.clear()
+                self.deliver(self.CALLS, archive=answer)
+            self.assertEqual(self.actions(), ["archive_file"])
+            self.assertFalse(export.stops_capture(str(error.exception)))
+
+    def test_short_or_wrong_files_are_never_saved(self):
+        for text in ("Lead id,Call Start Time,Caller name\r\na,21/12/2026 10:00:00,X\r\n", "Lead id,Name\r\na,X\r\n"):
+            with self.subTest(text=text), self.assertRaises(Stop):
+                self.deliver(text)
+        self.assertEqual(self.sent, [])
+
+    def test_leads_stay_by_activity_or_creation(self):
+        header = "Lead id,Name,Status,Created On,Last Activity On\r\n"
+        rows = ["active,N,S,01/05/2026,20/12/2026 09:00:00", "new,N,S,21/12/2026,", "old,N,S,01/05/2026,02/06/2026 09:00:00",
+                "never,N,S,01/05/2026,"]
+        self.deliver(header + "\r\n".join(rows) + "\r\n", key="leads")
+        self.assertEqual([r[0] for r in self.sent[2]["rows"]], ["active", "new"])
+
+    def test_cap_keeps_the_newest_rows_in_their_order(self):
+        header = ["Lead id", "Call Start Time"]
+        body = [[str(n), "%02d/12/2026 10:00:00" % (1 + n % 20)] for n in range(40)]
+        with patch.dict(export.TAB_CELLS, {"calls_sim": 10}):  # five rows of two columns
+            rows, capped = export.recent_rows("calls_sim", header, body, self.NOW)
+        self.assertEqual(([r[0] for r in rows], capped), (["17", "18", "19", "38", "39"], True))
+
+    def test_caps_leave_room_whatever_the_growth(self):
+        total = sum(export.TAB_CELLS.values())
+        self.assertLessEqual(total, 4_000_000)
+        self.assertLess(total + max(export.TAB_CELLS.values()), 7_000_000)  # both copies of the largest tab at once
+        self.assertEqual(set(export.TAB_CELLS), set(export.EXPORTS))
+        self.assertEqual(set(export.RECENT_BY), set(export.EXPORTS))
+
+    def test_unreadable_dates_drop_nothing(self):
+        header, good = ["Lead id", "Call Start Time"], ["a", "21/12/2026 10:00:00"]
+        rows, _ = export.recent_rows("calls_sim", header, [good] * 30 + [["b", ""]], self.NOW)
+        self.assertEqual(len(rows), 31)
+        with self.assertRaisesRegex(Stop, "could not be read"):
+            export.recent_rows("calls_sim", header, [good, ["b", "Dec 1"]], self.NOW)
+        with self.assertRaisesRegex(Stop, "no rows from the last 90 days"):
+            export.recent_rows("calls_sim", header, [["a", "01/05/2026 10:00:00"]], self.NOW)
+
+
+class LeadIdCheckTests(unittest.TestCase):
+    """The weekly check counts agreements and differences; it never writes and never stops the export."""
+
+    HEADER = ["Name", "Lead Source", "Created On", "Lead id"]
+    ROWS = [["Asha  Rao", "Facebook", "20/12/2026 18:39:41", "a" * 24], ["Ravi", "Website", "19/12/2026 09:05:07", "b" * 24],
+            ["Twin", "Facebook", "18/12/2026 10:00:05", "c" * 24], ["twin", "facebook", "18/12/2026 10:00:55", "d" * 24]]
+
+    def check(self, sheet, header=None):
+        asked = []
+
+        def receiver(url, secret, payload):
+            asked.append(payload)
+            if isinstance(sheet, Exception):
+                raise sheet
+            return {"ok": True, "ids": {k: sheet[k] for k in payload["keys"] if k in sheet}}
+        with patch.object(export, "call_receiver", side_effect=receiver), patch.object(export, "ID_BATCH", 2):
+            return export.check_lead_ids("url", "secret", header or self.HEADER, self.ROWS), asked
+
+    MINUTE = lead_key("Asha Rao", "2026-12-20T18:39:00+05:30", "Facebook")   # as the capture reads the list
+    SECOND = lead_key("Ravi", "2026-12-19T09:05:07+05:30", "Website")
+
+    def test_same_ids_agree(self):
+        report, asked = self.check({self.MINUTE: "a" * 24, self.SECOND: "B" * 24})
+        self.assertEqual(report, {"result": "all agree", "agree": 2, "differ": 0})
+        self.assertTrue(all(p["action"] == "ids" and len(p["keys"]) <= 2 for p in asked))
+
+    def test_a_different_id_is_reported(self):
+        self.assertEqual(self.check({self.MINUTE: "a" * 24, self.SECOND: "e" * 24})[0],
+                         {"result": "look at the differences", "agree": 1, "differ": 1})
+
+    def test_a_key_that_fits_two_leads_is_not_judged(self):
+        twin = lead_key("Twin", "2026-12-18T10:00:00+05:30", "Facebook")
+        self.assertEqual(self.check({twin: "c" * 24})[0]["result"], "nothing to compare")
+
+    def test_a_check_that_cannot_run_does_not_stop_the_export(self):
+        self.assertEqual(self.check(Stop("could not reach the Sheet receiver (URLError)"))[0]["result"], "not checked")
+        self.assertEqual(self.check({}, header=["Name", "Created On", "Lead id", "Other"])[0]["result"], "not checked")
 
 
 class DateRangeTests(unittest.TestCase):
