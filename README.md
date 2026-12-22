@@ -47,7 +47,11 @@ creation minute, name and source; the others wait for the Sunday export.
 It asks Zenrad what it has and sends only what is new or different. It never deletes, an empty value never replaces one
 Zenrad has, notes are never sent, and names go without phone numbers and emails. It refuses a database that is not Zenrad.
 A problem there stops nothing else: the report says "not updated" and why, and Zenrad shows that its data is getting old.
-To stop the feed, delete the two secrets.
+To stop the feed, delete its secrets.
+
+Zenrad is moving from Supabase to Cloudflare (owner, 22 Dec 2026). Until the switch the feed updates both: `ZENRAD_URL` and
+`ZENRAD_KEY` are Supabase, `ZENRAD_SITE` and `ZENRAD_SITE_KEY` are Zenrad's own server on Cloudflare. Each has its own part in the
+report, and a problem with one does not touch the other.
 
 ## TeleCRM exports (receiver v10)
 

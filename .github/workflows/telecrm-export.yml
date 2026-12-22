@@ -62,6 +62,8 @@ jobs:
           SHEET_SECRET: ${{ secrets.SHEET_SECRET }}
           ZENRAD_URL: ${{ secrets.ZENRAD_URL }}
           ZENRAD_KEY: ${{ secrets.ZENRAD_KEY }}
+          ZENRAD_SITE: ${{ secrets.ZENRAD_SITE }}
+          ZENRAD_SITE_KEY: ${{ secrets.ZENRAD_SITE_KEY }}
           EXPORT_WHICH: ${{ github.event.inputs.which || (github.event.schedule == '17 18 * * 0' && 'all') || 'activity' }}
         run: python tools/telecrm_export.py
       - name: Switch the export off after a stop that needs a person

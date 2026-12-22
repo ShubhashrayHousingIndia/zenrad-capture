@@ -591,7 +591,7 @@ def check_robots() -> None:
 
 def feed_zenrad(url: str, secret: str, records: dict[str, dict]) -> dict:
     """Send the captured leads to Zenrad under their TeleCRM IDs, which the Sheet knows. Never stops the capture."""
-    if not (os.environ.get("ZENRAD_URL") and os.environ.get("ZENRAD_KEY")):
+    if not zenrad_feed.places():
         return {"result": "not set up"}
     keys, known = list(records), {}
     try:
@@ -721,7 +721,7 @@ def parse_when_iso(value) -> datetime | None:
 
 def main() -> int:
     secrets = [os.environ.get(k) for k in ("TELECRM_USER", "TELECRM_PASS", "SHEET_SECRET", "SHEET_WEBHOOK_URL",
-                                           "ZENRAD_KEY", "ZENRAD_URL")]
+                                           "ZENRAD_KEY", "ZENRAD_URL", "ZENRAD_SITE_KEY", "ZENRAD_SITE")]
     try:
         report, code = {"result": "done", **run()}, 0
         report.update(RUN_NOTES)

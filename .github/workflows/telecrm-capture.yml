@@ -58,6 +58,8 @@ jobs:
           SHEET_SECRET: ${{ secrets.SHEET_SECRET }}
           ZENRAD_URL: ${{ secrets.ZENRAD_URL }}
           ZENRAD_KEY: ${{ secrets.ZENRAD_KEY }}
+          ZENRAD_SITE: ${{ secrets.ZENRAD_SITE }}
+          ZENRAD_SITE_KEY: ${{ secrets.ZENRAD_SITE_KEY }}
           CAPTURE_MAX_PAGES: ${{ github.event.inputs.max_pages || '15' }}
           CAPTURE_SINCE_HOURS: ${{ github.event.inputs.since_hours || '0' }}
         run: python tools/telecrm_capture.py

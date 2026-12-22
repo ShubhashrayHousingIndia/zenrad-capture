@@ -493,7 +493,7 @@ def check_lead_ids(url: str, secret: str, header: list[str], rows: list[list[str
 def feed_zenrad(key: str, header: list[str], body: list[list[str]], recent: list[list[str]], now: datetime) -> dict | None:
     """Send calls (every night) and leads (on Sundays) to Zenrad when that is set up. Never stops the export."""
     fields = ZENRAD_LEAD if key == "leads" else ZENRAD_CALLS.get(key)
-    if not fields or not (os.environ.get("ZENRAD_URL") and os.environ.get("ZENRAD_KEY")):
+    if not fields or not zenrad_feed.places():
         return None
     if not set(fields.values()) <= set(header):
         return {"result": "not updated", "reason": "a column Zenrad needs is missing from the export"}
@@ -582,7 +582,7 @@ def run(which: list[str]) -> dict:
 def main() -> int:
     which = GROUPS.get(os.environ.get("EXPORT_WHICH", "all").strip(), GROUPS["all"])
     secrets = [os.environ.get(k) for k in ("TELECRM_USER", "TELECRM_PASS", "SHEET_SECRET", "SHEET_WEBHOOK_URL",
-                                           "ZENRAD_KEY", "ZENRAD_URL")]
+                                           "ZENRAD_KEY", "ZENRAD_URL", "ZENRAD_SITE_KEY", "ZENRAD_SITE")]
     try:
         report, code = {"result": "done", **run(which)}, 0
         if any(r["result"] != "copied" for r in report["exports"].values()):  # a skipped export must not look like success

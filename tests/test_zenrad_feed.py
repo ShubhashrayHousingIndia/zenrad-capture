@@ -14,6 +14,7 @@ import telecrm_capture as capture
 import zenrad_feed as feed
 
 URL, KEY = "https://abcdefghijabcdefghij.supabase.co", "sb_secret_" + "k" * 30
+SITE, SITE_KEY = "https://preview.zenrad.pages.dev", "zf_" + "k" * 43
 A, B, C = "a" * 24, "b" * 24, "c" * 24
 NOW = datetime(2026, 12, 22, 2, 0, tzinfo=capture.IST)
 EXACT = "2026-12-20T10:05:30+05:30"  # when the stored leads were created
@@ -58,6 +59,36 @@ class FakeZenrad:
 
     def sent(self, table):
         return [row for path, body in self.asked if path == "rpc/import_batch" for row in body[table]]
+
+
+class FakeSite(FakeZenrad):
+    """Zenrad's own server on Cloudflare: the same data, asked for in its own way."""
+
+    def ask(self, path, body=None):
+        self.asked.append((path, body))
+        if path == "check":
+            return {"zenrad": 1}
+        if path == "leads":
+            return [self.leads[i] for i in body["ids"] if i in self.leads]
+        if path == "created-in":
+            return [x for x in self.leads.values() if feed.stamp(feed.when(x["created_at"]))[:16] in body["minutes"]]
+        if path == "projects":
+            return [x["project"] for x in self.leads.values()]
+        if path == "newest-call":
+            return {"at": max((c["call_time"] for c in self.calls.values()), default=None)}
+        if path == "calls":
+            return [c for i, c in sorted(self.calls.items()) if i > body["after"] and c["call_time"] >= body["since"]][:2]
+        if path == "import":
+            for new, table in ((body["leads"], self.leads), (body["calls"], self.calls)):
+                for row in new:
+                    table.setdefault(row["id"], {"id": row["id"]}).update(row)
+            return {"leads_changed": len(body["leads"]), "calls_changed": len(body["calls"])}
+        if path == "first-calls":
+            return {"changed": len(body["marks"])}
+        self.synced.append(body)
+
+    def sent(self, table):
+        return [row for path, body in self.asked if path == "import" for row in body[table]]
 
 
 class FeedCase(unittest.TestCase):
@@ -229,6 +260,36 @@ class SafetyTests(FeedCase):
         self.assertEqual(report, {"result": "not updated", "reason": "Zenrad answered HTTP 500"})
         self.assertEqual((db.synced[0]["p_ok"], db.synced[0]["p_error"]), (False, "Zenrad answered HTTP 500"))
 
+    def test_both_databases_get_the_same_and_do_not_disturb_each_other(self):
+        old, new = FakeZenrad(leads=[stored(A)]), FakeSite(leads=[stored(A), stored(B, name="Only here")], calls=[known(call())])
+        rows = [lead(A, status="Lost Not Interested", assignee="AB Asha Bose", first_call="2026-12-20T10:30:00+05:30"), lead("", name="Only here", status="Follow-up")]
+        with patch.dict(os.environ, {"ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}), \
+                patch.object(feed.Zenrad, "ask", autospec=True, side_effect=lambda z, path, body=None: (new if isinstance(z, feed.OnCloudflare) else old).ask(path, body)):
+            report = feed.feed_leads("t", rows, capture.clean_name, from_list=True)
+            calls = feed.feed_calls("t", [call(), call(at="2026-12-21T11:00:00+05:30")], NOW)
+            self.assertEqual([(r["result"], r["new"]) for r in (calls["supabase"], calls["cloudflare"])], [("updated", 2), ("updated", 1)])
+            old.fail = ("sync_state", "Zenrad answered HTTP 503")
+            again = feed.feed_leads("t", rows, capture.clean_name, from_list=True)
+        change = {"id": A, "assignee": "Asha Bose", "status": "Lost", "lost_reason": "Not Interested"}
+        self.assertEqual((old.sent("p_leads"), new.sent("leads")), ([change], [change, {"id": B, "status": "Follow-up"}]))
+        self.assertEqual([(r["result"], r["first_calls_marked"], r["found_by_name_and_minute"]) for r in report.values()], [("updated", 1, 0), ("updated", 1, 1)])
+        self.assertIn(("first-calls", {"marks": [{"id": A, "at": "2026-12-20T05:00:00Z"}]}), new.asked)
+        self.assertEqual((again["supabase"], again["cloudflare"]["result"], again["cloudflare"]["leads_changed"]),
+                         ({"result": "not updated", "reason": "Zenrad answered HTTP 503"}, "updated", 1))
+        self.assertEqual([(s["ok"], s["adapter"]) for s in new.synced], [(True, "t")] * 3)
+
+    def test_only_our_own_kind_of_site_and_key_is_accepted(self):
+        for url, key in ((SITE.replace("https", "http"), SITE_KEY), ("https://zenrad.pages.dev.evil.example", SITE_KEY), (SITE + "/x", SITE_KEY),
+                         ("https://evil.example", SITE_KEY), (SITE, KEY), (SITE, "zf_short")):
+            with self.subTest(url=url), self.assertRaises(feed.FeedError):
+                feed.OnCloudflare(url, key)
+        site, seen = self.answers({"zenrad": 1}, zenrad=feed.OnCloudflare(SITE, SITE_KEY))
+        site.check()
+        self.assertEqual((seen[0].full_url, seen[0].get_method(), seen[0].get_header("Authorization"), seen[0].get_header("Apikey"), seen[0].get_header("User-agent")),
+                         (SITE + "/api/feed/check", "POST", "Bearer " + SITE_KEY, None, "zenrad-feed"))
+        with self.assertRaisesRegex(feed.FeedError, "not Zenrad"):
+            self.answers({"hello": 1}, zenrad=feed.OnCloudflare(SITE, SITE_KEY))[0].check()
+
     def test_another_database_is_refused_before_anything_is_sent(self):
         db = self.db(fail=("sync_state", "Zenrad answered HTTP 404"))
         self.assertEqual(feed.feed_leads("t", [lead(A)], capture.clean_name)["reason"], "this database is not Zenrad")
@@ -239,8 +300,8 @@ class SafetyTests(FeedCase):
             with self.subTest(url=url), self.assertRaises(feed.FeedError):
                 feed.Zenrad(url, KEY)
 
-    def answers(self, *replies, key=KEY):
-        zenrad, seen = feed.Zenrad(URL, key), []
+    def answers(self, *replies, key=KEY, zenrad=None):
+        zenrad, seen = zenrad or feed.Zenrad(URL, key), []
 
         def opened(req, timeout):
             seen.append(req)

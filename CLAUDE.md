@@ -31,5 +31,5 @@ systems, personal data or secrets to any file, commit message or log.
   pages. Never retry a failed login: a stop that needs a person switches the schedule off.
   In the export job, a problem with the export panel, the report file or the export Sheet switches off the export only
   (owner, 22 Dec 2026); every other stop there switches the capture off too. A new stop counts as the second kind.
-- The username, password, Sheet secret, Zenrad address and Zenrad key are never printed, logged or written to files.
+- The username, password, Sheet secret, Zenrad addresses and Zenrad keys are never printed, logged or written to files.
 - Logs and run summaries show counts only, never lead details.

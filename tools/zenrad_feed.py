@@ -3,8 +3,9 @@
 It uses Zenrad's own import functions, the ones its upload page uses: import_batch, mark_first_call_seen and record_sync.
 It reads what Zenrad already has and sends only what is new or changed. It never deletes anything.
 
-The address and the key come from the environment (ZENRAD_URL, ZENRAD_KEY) and are never printed. Without them the feed
-does nothing. A feed problem never stops the capture, the export or the Google Sheet: it is reported, and Zenrad shows by
+Zenrad is moving from Supabase to Cloudflare, so there can be two databases, and each gets the same updates on its own:
+ZENRAD_URL and ZENRAD_KEY for Supabase, ZENRAD_SITE and ZENRAD_SITE_KEY for Zenrad's own server on Cloudflare. The addresses
+and keys come from the environment and are never printed. Without them the feed does nothing. A feed problem never stops the capture, the export or the Google Sheet: it is reported, and Zenrad shows by
 itself that its data is getting old. Notes are never sent, and names go without phone numbers or emails.
 """
 from __future__ import annotations
@@ -18,6 +19,8 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 URL_RX = re.compile(r"https://[a-z]{20}\.supabase\.co")
+SITE_RX = re.compile(r"https://(?:[a-z0-9-]+\.)?[a-z0-9-]+\.pages\.dev")
+SITE_KEY = re.compile(r"zf_[\w-]{40,100}")
 LEAD_ID = re.compile(r"[0-9a-f]{24}")
 BLANK = {"", "-", "--", "\u2014", "_", "__empty__"}  # how TeleCRM shows "nothing", in lists and in exports
 LEAD_FIELDS = ("name", "source", "project", "assignee", "created_at", "status", "lost_reason", "status_changed_at")
@@ -55,22 +58,24 @@ def stamp(moment: datetime | None) -> str:
 
 
 class Zenrad:
+    """The database on Supabase, through its import functions."""
+
     def __init__(self, url: str, key: str):
         url = url.strip().rstrip("/")
         if not URL_RX.fullmatch(url) or len(key.strip()) < 20:
             raise FeedError("ZENRAD_URL or ZENRAD_KEY does not look right")
-        self.base, self.key = url + "/rest/v1/", key.strip()
+        self.base, key = url + "/rest/v1/", key.strip()
+        self.headers = {"apikey": key, "Content-Type": "application/json", "Accept": "application/json"}
+        if key.startswith("eyJ"):  # the older kind of key is also the login token; the newer kind is not
+            self.headers["Authorization"] = "Bearer " + key
         self.open = urllib.request.build_opener(NoRedirect).open
 
     def ask(self, path: str, body: dict | None = None):
         """One request, repeated once if the connection or the server failed: every import can safely be repeated."""
-        headers = {"apikey": self.key, "Content-Type": "application/json", "Accept": "application/json"}
-        if self.key.startswith("eyJ"):  # the older kind of key is also the login token; the newer kind is not
-            headers["Authorization"] = "Bearer " + self.key
         data = None if body is None else json.dumps(body).encode("utf-8")
         problem = ""
         for _ in range(2):
-            req = urllib.request.Request(self.base + path, data=data, headers=headers, method="POST" if data else "GET")
+            req = urllib.request.Request(self.base + path, data=data, headers=self.headers, method="POST" if data else "GET")
             try:
                 with self.open(req, timeout=TIMEOUT_S) as resp:
                     text = resp.read().decode("utf-8")
@@ -138,14 +143,65 @@ class Zenrad:
         parts = [(leads[i:i + SEND_LEADS], []) for i in range(0, len(leads), SEND_LEADS)]
         parts += [([], calls[i:i + SEND_CALLS]) for i in range(0, len(calls), SEND_CALLS)]
         for some_leads, some_calls in parts:
-            res = self.ask("rpc/import_batch", {"p_leads": some_leads, "p_calls": some_calls}) or {}
+            res = self.put(some_leads, some_calls) or {}
             done["leads"] += int(res.get("leads_changed") or 0)
             done["calls"] += int(res.get("calls_changed") or 0)
         return done
 
+    def put(self, leads: list[dict], calls: list[dict]) -> dict:
+        return self.ask("rpc/import_batch", {"p_leads": leads, "p_calls": calls})
+
+    def mark(self, marks: list[dict]) -> int:
+        return int(self.ask("rpc/mark_first_call_seen", {"p_marks": marks}) or 0)
+
     def record(self, adapter: str, ok: bool, done: dict, error: str | None = None) -> None:
         self.ask("rpc/record_sync", {"p_adapter": adapter, "p_ok": ok, "p_leads": done["leads"], "p_calls": done["calls"],
                                      "p_error": error})
+
+
+class OnCloudflare(Zenrad):
+    """The same on Cloudflare, through Zenrad's own server. Its key can only ask and import: it cannot delete or sign in."""
+
+    def __init__(self, url: str, key: str):
+        url, key = url.strip().rstrip("/"), key.strip()
+        if not SITE_RX.fullmatch(url) or not SITE_KEY.fullmatch(key):
+            raise FeedError("ZENRAD_SITE or ZENRAD_SITE_KEY does not look right")
+        self.base = url + "/api/feed/"
+        self.headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "application/json",
+                        "User-Agent": "zenrad-feed"}  # Cloudflare turns away programs that do not say what they are
+        self.open = urllib.request.build_opener(NoRedirect).open
+
+    def check(self) -> None:
+        if (self.ask("check", {}) or {}).get("zenrad") != 1:
+            raise FeedError("this address is not Zenrad")
+
+    def leads(self, ids: list[str]) -> dict[str, dict]:
+        return {row["id"]: row for i in range(0, len(ids), PAGE) for row in self.ask("leads", {"ids": ids[i:i + PAGE]})}
+
+    def created_in(self, minutes: list[datetime]) -> list[dict]:
+        return self.ask("created-in", {"minutes": [stamp(m)[:16] for m in minutes]})
+
+    def projects(self) -> set[str]:
+        return {blank(name) for name in self.ask("projects", {})} - {""}
+
+    def newest_call(self) -> datetime | None:
+        return when(self.ask("newest-call", {})["at"])
+
+    def calls(self, since: datetime) -> dict[str, dict]:
+        have, last = {}, ""
+        while rows := self.ask("calls", {"since": stamp(since), "after": last}):
+            have.update((row["id"], row) for row in rows)
+            last = rows[-1]["id"]
+        return have
+
+    def put(self, leads: list[dict], calls: list[dict]) -> dict:
+        return self.ask("import", {"leads": leads, "calls": calls})
+
+    def mark(self, marks: list[dict]) -> int:
+        return int(self.ask("first-calls", {"marks": marks})["changed"])
+
+    def record(self, adapter: str, ok: bool, done: dict, error: str | None = None) -> None:
+        self.ask("sync", {"adapter": adapter, "ok": ok, "leads": done["leads"], "calls": done["calls"], "error": error})
 
 
 def find_ids(rows: list[dict], zenrad: Zenrad, clean_name, taken: set[str]) -> list[dict]:
@@ -282,22 +338,26 @@ def call_changes(rows: list[dict], have: dict[str, dict]) -> tuple[list[dict], d
     return out, counts
 
 
-def connect():
-    url, key = os.environ.get("ZENRAD_URL", ""), os.environ.get("ZENRAD_KEY", "")
-    if not url or not key:
-        return None
-    zenrad = Zenrad(url, key)
-    zenrad.check()
-    return zenrad
+def places() -> list[tuple[str, type[Zenrad], str, str]]:
+    """The databases that are set up: name, kind, address, key."""
+    kinds = (("supabase", Zenrad, "ZENRAD_URL", "ZENRAD_KEY"), ("cloudflare", OnCloudflare, "ZENRAD_SITE", "ZENRAD_SITE_KEY"))
+    found = [(name, kind, os.environ.get(url, ""), os.environ.get(key, "")) for name, kind, url, key in kinds]
+    return [place for place in found if place[2] and place[3]]
 
 
 def feed(adapter: str, work) -> dict:
-    """Run one update and tell Zenrad how it went. Always returns a report with counts only; never raises."""
+    """Run one update for each database and tell it how it went. Always returns reports with counts only; never raises. A
+    problem with one does not touch the other."""
+    reports = {name: feed_one(adapter, work, kind, url, key) for name, kind, url, key in places()}
+    return {"result": "not set up"} if not reports else next(iter(reports.values())) if len(reports) == 1 else reports
+
+
+def feed_one(adapter: str, work, kind: type[Zenrad], url: str, key: str) -> dict:
     zenrad = None
     try:
-        zenrad = connect()
-        if zenrad is None:
-            return {"result": "not set up"}
+        place = kind(url, key)
+        place.check()
+        zenrad = place  # from here on it is known to be Zenrad, and hears how it went
         done, report = work(zenrad)
         zenrad.record(adapter, True, done)
         return {"result": "updated", "leads_changed": done["leads"], "calls_changed": done["calls"], **report}
@@ -322,7 +382,7 @@ def feed_leads(adapter: str, rows: list[dict], clean_name, from_list: bool = Fal
         done = zenrad.send(lead_changes(leads, have, clean_name, from_list), [])
         marks = first_call_marks(leads, have)
         for i in range(0, len(marks), SEND_LEADS):
-            done["leads"] += int(zenrad.ask("rpc/mark_first_call_seen", {"p_marks": marks[i:i + SEND_LEADS]}) or 0)
+            done["leads"] += zenrad.mark(marks[i:i + SEND_LEADS])
         return done, {"leads_new_to_zenrad": len(usable) - len(have), "first_calls_marked": len(marks),
                       "without_telecrm_id": len(no_id) - len(found), "found_by_name_and_minute": len(found)}
     return feed(adapter, work)
