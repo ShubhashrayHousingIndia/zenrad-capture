@@ -1,0 +1,277 @@
+"""Offline checks for the Zenrad feed: a stand-in database, invented leads, no network."""
+import io
+import json
+import os
+import re
+import unittest
+import urllib.error
+from datetime import datetime
+from unittest.mock import patch
+from urllib.parse import unquote
+
+from tools import telecrm_export as export
+import telecrm_capture as capture
+import zenrad_feed as feed
+
+URL, KEY = "https://abcdefghijabcdefghij.supabase.co", "sb_secret_" + "k" * 30
+A, B, C = "a" * 24, "b" * 24, "c" * 24
+NOW = datetime(2026, 12, 22, 2, 0, tzinfo=capture.IST)
+EXACT = "2026-12-20T10:05:30+05:30"  # when the stored leads were created
+
+
+class FakeZenrad:
+    """Answers the few questions the feed asks, and applies imports the way import_batch does."""
+
+    def __init__(self, leads=(), calls=(), fail=None):
+        self.leads, self.calls = {x["id"]: dict(x) for x in leads}, {x["id"]: dict(x) for x in calls}
+        self.asked, self.synced, self.fail = [], [], fail
+
+    def ask(self, path, body=None):
+        self.asked.append((path.split("?")[0], body))
+        if self.fail and path.startswith(self.fail[0]):
+            raise feed.FeedError(self.fail[1])
+        query = unquote(path)
+        if path.startswith(("sync_state", "rule_config")):
+            return [{"id": 1}]
+        if path.startswith("leads?select=project"):
+            return [{"project": x["project"]} for x in self.leads.values() if "," not in (x.get("project") or ",")]
+        if path.startswith("leads"):
+            ids = re.search(r"in\.\((.*)\)", query).group(1).split(",")
+            return [{**{k: v for k, v in self.leads[i].items() if k != "assignee"},
+                     "assignees": {"name": self.leads[i].get("assignee")}} for i in ids if i in self.leads]
+        if path.startswith("calls?select=call_time"):
+            return [{"call_time": max(c["call_time"] for c in self.calls.values())}] if self.calls else []
+        if path.startswith("calls"):
+            since, last = re.search(r"gte\.([^&]+)&id=gt\.([^&]+)&", query).groups()
+            return [c for i, c in sorted(self.calls.items()) if i > last and c["call_time"] >= since][:feed.PAGE]
+        if path == "rpc/import_batch":
+            for new, table in ((body["p_leads"], self.leads), (body["p_calls"], self.calls)):
+                for row in new:
+                    table.setdefault(row["id"], {"id": row["id"]}).update(row)
+            return {"leads_changed": len(body["p_leads"]), "calls_changed": len(body["p_calls"])}
+        if path == "rpc/mark_first_call_seen":
+            return len(body["p_marks"])
+        self.synced.append(body)
+
+    def sent(self, table):
+        return [row for path, body in self.asked if path == "rpc/import_batch" for row in body[table]]
+
+
+class FeedCase(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"ZENRAD_URL": URL, "ZENRAD_KEY": KEY}))
+
+    def db(self, **kw):
+        fake = FakeZenrad(**kw)
+        self.enterContext(patch.object(feed.Zenrad, "ask", side_effect=fake.ask))
+        return fake
+
+
+def lead(lead_id, **kw):
+    return {"id": lead_id, "name": "Asha Rao", "source": "Website", "project": "P1", "assignee": "Agent One",
+            "created_at": "2026-12-20T10:05:00+05:30", "status": "Fresh", **kw}
+
+
+def stored(lead_id, **kw):
+    return {**lead(lead_id), "created_at": "2026-12-20T04:35:30.5+00:00", "lost_reason": None, "status_changed_at": None,
+            "first_call_at": None, **kw}
+
+
+class LeadTests(FeedCase):
+    def test_new_lead_goes_whole_and_without_contact_details(self):
+        db = self.db()
+        report = feed.feed_leads("t", [lead(A, name="Asha 98765 43210 a@b.in", first_call="2026-12-20T10:30:00+05:30")],
+                                 capture.clean_name)
+        self.assertEqual(db.sent("p_leads"), [{"id": A, "name": "Asha", "source": "Website", "project": "P1",
+                                               "assignee": "Agent One", "created_at": "2026-12-20T04:35:00Z", "status": "Fresh"}])
+        self.assertIn(("rpc/mark_first_call_seen", {"p_marks": [{"id": A, "at": "2026-12-20T05:00:00Z"}]}), db.asked)
+        self.assertEqual((report["result"], report["leads_new_to_zenrad"], report["first_calls_marked"]), ("updated", 1, 1))
+        self.assertEqual((db.synced[0]["p_ok"], db.synced[0]["p_leads"]), (True, 2))
+
+    def test_known_lead_sends_only_what_differs(self):
+        db = self.db(leads=[stored(A), stored(B, name=None)])
+        feed.feed_leads("t", [lead(A, status="Lost", project="--"), lead(B)], capture.clean_name)
+        self.assertEqual(db.sent("p_leads"), [{"id": A, "status": "Lost", "created_at": "2026-12-20T04:35:00Z"},
+                                              {"id": B, "name": "Asha Rao", "created_at": "2026-12-20T04:35:00Z"}])
+
+    def test_only_an_export_corrects_a_known_creation_time(self):
+        have, row = {A: stored(A)}, lead(A, created_at="2026-12-20T10:05:44+05:30")
+        self.assertEqual(feed.lead_changes([row], have, capture.clean_name), [{"id": A, "created_at": "2026-12-20T04:35:44Z"}])
+        self.assertEqual(feed.lead_changes([row], have, capture.clean_name, from_list=True), [])
+
+    def test_list_wording_is_put_the_way_the_exports_have_it(self):
+        self.assertEqual([feed.person(x) for x in ("AB Asha Bose", "AH Asha", "AR Asha Devi Rao", "Asha Bose", "AB Ravi Das",
+                                                   "AB", "", None)],
+                         ["Asha Bose", "Asha", "Asha Devi Rao", "Asha Bose", "AB Ravi Das", "AB", "", ""])
+        names = {"Park One", "Park One Hill", "Lake XYZ"}
+        self.assertEqual([feed.split_projects(x, names) for x in ("Park One Hill", "Lake XYZPark One", "Park OneNew Place",
+                                                                  "New McPlace", "Park One HillLake XYZPark One")],
+                         [["Park One Hill"], ["Lake XYZ", "Park One"], ["Park One", "New Place"], ["New McPlace"],
+                          ["Park One Hill", "Lake XYZ", "Park One"]])
+
+    def test_leads_from_the_list_that_did_not_change_send_nothing(self):
+        db = self.db(leads=[stored(A, assignee="Asha Bose", status="Lost", lost_reason="Lost to competitor", project="P Two,P One"),
+                            stored(B, project="P One")])
+        rows = [lead(A, assignee="AB Asha Bose", status="Lost Lost to competitor", project="P OneP Two"), lead(B, project="P One")]
+        report = feed.feed_leads("t", rows, capture.clean_name, from_list=True)
+        self.assertEqual((report["result"], db.sent("p_leads")), ("updated", []))
+        rows = [lead(A, assignee="AR Asha Rao", status="Follow-up", project="P One"),
+                lead(B, assignee="AB Asha Bose", status="Lost No budget", project="P OneP Two"), lead(C, status="Lost", project="")]
+        feed.feed_leads("t", rows, capture.clean_name, from_list=True)
+        self.assertEqual(db.sent("p_leads")[:2], [
+            {"id": A, "assignee": "Asha Rao", "status": "Follow-up", "project": "P One"},
+            {"id": B, "assignee": "Asha Bose", "status": "Lost", "lost_reason": "No budget", "project": "P One,P Two"}])
+
+    def test_nothing_changed_sends_nothing_but_still_counts_as_a_sync(self):
+        db = self.db(leads=[stored(A)])
+        report = feed.feed_leads("t", [lead(A, created_at=EXACT)], capture.clean_name)
+        self.assertEqual((db.sent("p_leads"), report["leads_changed"]), ([], 0))
+        self.assertEqual((db.synced[0]["p_ok"], db.synced[0]["p_leads"]), (True, 0))
+
+    def test_empty_values_and_placeholders_never_replace_anything(self):
+        db = self.db(leads=[stored(A, lost_reason="Budget")])
+        blanks = {k: "-" for k in ("source", "project", "assignee", "status", "lost_reason")}
+        feed.feed_leads("t", [{**lead(A, name="_", created_at=EXACT), **blanks}], capture.clean_name)
+        self.assertEqual(db.sent("p_leads"), [])
+
+    def test_lead_without_an_id_is_counted_not_sent(self):
+        db = self.db()
+        self.assertEqual(feed.feed_leads("t", [lead("")], capture.clean_name)["without_telecrm_id"], 1)
+        self.assertEqual(db.sent("p_leads"), [])
+
+    def test_first_call_rules(self):
+        have = {A: stored(A), B: stored(B, first_call_at="2026-12-20T05:00:00+00:00")}
+        marks = feed.first_call_marks([
+            {"id": A, "first_call": "2026-12-20T10:05:31+05:30"},     # a second after the creation at 10:05:30
+            {"id": A, "first_call": "2026-12-20T10:05:29+05:30"},     # the incoming call that created the lead
+            {"id": B, "first_call": "2026-12-20T10:10:00+05:30"},     # Zenrad has a first call already
+            {"id": C, "first_call": "2026-12-19T09:00:00+05:30", "created_at": "2026-12-20T10:05:00+05:30"}], have)
+        self.assertEqual(marks, [{"id": A, "at": "2026-12-20T04:35:31Z"}])
+
+
+def call(lead_id=A, at="2026-12-21T10:00:00+05:30", agent="Agent One", duration="42", outcome="CONNECTED"):
+    return {"lead_id": lead_id, "call_time": at, "agent": agent, "duration": duration, "outcome": outcome,
+            "direction": "Outgoing Call"}
+
+
+def known(row, **kw):
+    c = {"lead_id": row["lead_id"], "call_time": feed.stamp(feed.when(row["call_time"])), "agent": feed.blank(row["agent"])}
+    return {"id": feed.call_id(c), "call_time": c["call_time"], "duration_seconds": 42, "outcome": "CONNECTED", **kw}
+
+
+class CallTests(FeedCase):
+    def feed(self, rows, **kw):
+        db = self.db(**kw)
+        return feed.feed_calls("t", rows, NOW), db.sent("p_calls"), db
+
+    def test_new_call_gets_the_id_the_upload_page_would_give(self):
+        _, sent, _ = self.feed([call(outcome="-", duration="-")])
+        self.assertEqual(sent, [{"id": "auto|%s|2026-12-21T04:30:00.000Z|agent one" % A, "lead_id": A, "agent": "Agent One",
+                                 "call_time": "2026-12-21T04:30:00Z", "direction": "Outgoing Call", "duration_seconds": "0"}])
+
+    def test_known_calls_are_not_sent_again(self):
+        report, sent, _ = self.feed([call(), call()], calls=[known(call())])
+        self.assertEqual((sent, report["new"], report["changed"]), ([], 0, 0))
+
+    def test_renamed_agent_does_not_double_a_call(self):
+        report, sent, _ = self.feed([call(agent="Agent One Senior")], calls=[known(call())])
+        self.assertEqual((sent, report["new"]), ([], 0))
+
+    def test_feedback_added_later_updates_the_same_call(self):
+        report, sent, _ = self.feed([call(agent="Agent One Senior")], calls=[known(call(), outcome=None)])
+        self.assertEqual((report["new"], report["changed"], sent[0]["id"], sent[0]["outcome"]),
+                         (0, 1, known(call())["id"], "CONNECTED"))
+
+    def test_call_moved_to_a_merged_lead_is_not_doubled(self):
+        report, sent, _ = self.feed([call(lead_id=B)], calls=[known(call())])
+        self.assertEqual((sent, report["under_another_lead"]), ([], 1))
+
+    def test_catches_up_after_a_gap_but_not_without_limit(self):
+        rows = [call(at="2026-11-20T10:00:00+05:30"), call(at="2026-06-01T10:00:00+05:30")]
+        report, sent, _ = self.feed(rows, calls=[known(call(at="2026-11-19T10:00:00+05:30"))])
+        self.assertEqual((len(sent), report["compared"]), (1, 1))
+
+    def test_pages_through_many_known_calls(self):
+        rows = [call(at="2026-12-21T10:%02d:%02d+05:30" % (n // 60, n % 60)) for n in range(25)]
+        with patch.object(feed, "PAGE", 10):
+            self.assertEqual(self.feed(rows, calls=[known(r) for r in rows])[1], [])
+
+
+class SafetyTests(FeedCase):
+    def test_not_set_up_does_nothing(self):
+        with patch.dict(os.environ, {"ZENRAD_KEY": ""}):
+            self.assertEqual(feed.feed_leads("t", [lead(A)], capture.clean_name), {"result": "not set up"})
+
+    def test_a_failure_is_reported_and_never_raised(self):
+        db = self.db(fail=("rpc/import_batch", "Zenrad answered HTTP 500"))
+        report = feed.feed_leads("t", [lead(A)], capture.clean_name)
+        self.assertEqual(report, {"result": "not updated", "reason": "Zenrad answered HTTP 500"})
+        self.assertEqual((db.synced[0]["p_ok"], db.synced[0]["p_error"]), (False, "Zenrad answered HTTP 500"))
+
+    def test_another_database_is_refused_before_anything_is_sent(self):
+        db = self.db(fail=("sync_state", "Zenrad answered HTTP 404"))
+        self.assertEqual(feed.feed_leads("t", [lead(A)], capture.clean_name)["reason"], "this database is not Zenrad")
+        self.assertEqual([p for p, _ in db.asked], ["sync_state"])
+
+    def test_only_a_supabase_address_is_accepted(self):
+        for url in ("http://abcdefghijabcdefghij.supabase.co", URL + ".evil.example", "https://evil.example", URL + "/x", ""):
+            with self.subTest(url=url), self.assertRaises(feed.FeedError):
+                feed.Zenrad(url, KEY)
+
+    def answers(self, *replies, key=KEY):
+        zenrad, seen = feed.Zenrad(URL, key), []
+
+        def opened(req, timeout):
+            seen.append(req)
+            reply = replies[min(len(seen), len(replies)) - 1]
+            if isinstance(reply, int):
+                raise urllib.error.HTTPError(req.full_url, reply, "x", {}, io.BytesIO(b"secret details"))
+            if isinstance(reply, Exception):
+                raise reply
+            return io.BytesIO(json.dumps(reply).encode())
+        zenrad.open = opened
+        return zenrad, seen
+
+    def test_keys_travel_in_the_right_header(self):
+        for key, bearer in ((KEY, None), ("eyJ" + "k" * 40, "Bearer eyJ" + "k" * 40)):
+            zenrad, seen = self.answers([], key=key)
+            zenrad.ask("x")
+            self.assertEqual((seen[0].get_header("Apikey"), seen[0].get_header("Authorization")), (key, bearer))
+
+    def test_retries_once_and_errors_stay_silent_about_details(self):
+        zenrad, seen = self.answers(503, [{"id": 1}])
+        self.assertEqual((zenrad.ask("x"), len(seen)), ([{"id": 1}], 2))
+        for reply, times, text in ((401, 1, "Zenrad refused the key (HTTP 401)"), (400, 1, "Zenrad answered HTTP 400"),
+                                   (500, 2, "Zenrad answered HTTP 500"), (302, 1, "Zenrad answered HTTP 302"),
+                                   (OSError("https://secret"), 2, "could not reach Zenrad (OSError)")):
+            zenrad, seen = self.answers(reply)
+            with self.subTest(reply=reply), self.assertRaises(feed.FeedError) as error:
+                zenrad.ask("x")
+            self.assertEqual((str(error.exception), len(seen)), (text, times))
+
+
+class HookTests(FeedCase):
+    def test_capture_uses_the_ids_the_sheet_knows(self):
+        db = self.db()
+        records = {"k1": {"Name": "Asha", "Status": "Fresh", "Lead Source": "Website", "Created On": "2026-12-20T10:05:00+05:30",
+                          "Assignee": "Agent One", "TeleCRM ID": A}, "k2": {"Name": "Ravi", "Status": "Fresh"}}
+        with patch.object(capture, "call_receiver", return_value={"ok": True, "ids": {"k1": A}}):
+            report = capture.feed_zenrad("url", "secret", records)
+        self.assertEqual(([r["id"] for r in db.sent("p_leads")], report["without_telecrm_id"]), ([A], 1))
+
+    def test_capture_survives_a_receiver_problem(self):
+        with patch.object(capture, "call_receiver", side_effect=capture.Stop("could not reach the Sheet receiver (X)")):
+            self.assertEqual(capture.feed_zenrad("url", "secret", {"k": {}})["result"], "not updated")
+
+    def test_export_rows_reach_zenrad(self):
+        db = self.db()
+        header = ["Call Start Time", "Call Type", "Duration(in sec)", "Feedback", "Caller name", "Lead id"]
+        body = [["21/12/2026 10:00:00", "Outgoing Call", "42", "CONNECTED", "Agent One", A]]
+        self.assertEqual(export.feed_zenrad("calls_sim", header, body, body, NOW)["new"], 1)
+        self.assertEqual(db.sent("p_calls")[0]["id"], known(call())["id"])
+        self.assertIsNone(export.feed_zenrad("notes", ["User Note"], [["x"]], [["x"]], NOW))
+        self.assertEqual(export.feed_zenrad("calls_sim", ["Lead id"], [], [], NOW)["result"], "not updated")
+
+
+if __name__ == "__main__":
+    unittest.main()

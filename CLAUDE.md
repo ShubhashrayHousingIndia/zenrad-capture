@@ -12,6 +12,8 @@ systems, personal data or secrets to any file, commit message or log.
   repository, a commit, a log or a run summary. On 22 Dec 2026 the owner chose to save the complete exports as zip files
   in their own Google Drive and to keep only the last 90 days in the Sheet: never drop rows from a tab before the
   complete file is saved and checked.
+  On 22 Dec 2026 the owner approved sending leads and calls to their own Zenrad database (`tools/zenrad_feed.py`): never
+  notes, phone numbers or emails, never a delete, and nothing beyond Zenrad's own import functions without a new yes.
 - Never guess TeleCRM fields; look first, with the owner's yes.
 - Do not change TeleCRM, the Google Sheet receiver or the schedule without the owner's yes.
 - Keep replies short and plain.
@@ -29,5 +31,5 @@ systems, personal data or secrets to any file, commit message or log.
   pages. Never retry a failed login: a stop that needs a person switches the schedule off.
   In the export job, a problem with the export panel, the report file or the export Sheet switches off the export only
   (owner, 22 Dec 2026); every other stop there switches the capture off too. A new stop counts as the second kind.
-- The username, password and Sheet secret are never printed, logged or written to files.
+- The username, password, Sheet secret, Zenrad address and Zenrad key are never printed, logged or written to files.
 - Logs and run summaries show counts only, never lead details.

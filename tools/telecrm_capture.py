@@ -14,6 +14,8 @@ What it does, once per run:
    owner asked for it on 20 Dec 2026), with anything that looks like a phone number or email taken out. Phone, email and
    call recordings are never read as columns.
 5. Sends the 19 approved columns and the name to the Google Sheet receiver (tools/sheet_receiver.gs) with a shared secret.
+6. Sends the same leads to the owner's Zenrad database (tools/zenrad_feed.py) when that is set up. A problem there never
+   stops the capture.
 
 Nothing about a lead is printed: the log and the run summary show counts only. Login values and the secret are never
 printed, logged or written.
@@ -33,6 +35,9 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from urllib.robotparser import RobotFileParser
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zenrad_feed  # noqa: E402
 
 ORIGIN = "https://next.telecrm.in"
 ALLOWED_HOSTS = {"next.telecrm.in"}
@@ -584,6 +589,23 @@ def check_robots() -> None:
             raise Stop("robots.txt disallows " + path)
 
 
+def feed_zenrad(url: str, secret: str, records: dict[str, dict]) -> dict:
+    """Send the captured leads to Zenrad under their TeleCRM IDs, which the Sheet knows. Never stops the capture."""
+    if not (os.environ.get("ZENRAD_URL") and os.environ.get("ZENRAD_KEY")):
+        return {"result": "not set up"}
+    keys, known = list(records), {}
+    try:
+        for i in range(0, len(keys), 500):
+            known.update(call_receiver(url, secret, {"action": "ids", "keys": keys[i:i + 500]}).get("ids") or {})
+    except Stop as e:
+        return {"result": "not updated", "reason": str(e)}
+    rows = [{"id": str(known.get(key) or rec.get("TeleCRM ID") or "").strip().lower(), "name": rec.get("Name"),
+             "source": rec.get("Lead Source"), "project": rec.get("Interested Project"), "assignee": rec.get("Assignee"),
+             "created_at": rec.get("Created On"), "status": rec.get("Status"), "first_call": rec.get("First Call")}
+            for key, rec in records.items()]
+    return zenrad_feed.feed_leads("telecrm_capture", rows, clean_name, from_list=True)
+
+
 def run() -> dict:
     from playwright.sync_api import sync_playwright
 
@@ -685,6 +707,8 @@ def run() -> dict:
                                 "older_without_id_left_alone": ids.skipped_old,
                                 "viewing_changed_last_activity": ids.side_effect,
                                 "sheet_receiver_needs_update": ids.receiver_too_old}})
+    if not backfill:
+        report["zenrad"] = feed_zenrad(url, secret, records)
     return report
 
 
@@ -696,7 +720,8 @@ def parse_when_iso(value) -> datetime | None:
 
 
 def main() -> int:
-    secrets = [os.environ.get(k) for k in ("TELECRM_USER", "TELECRM_PASS", "SHEET_SECRET", "SHEET_WEBHOOK_URL")]
+    secrets = [os.environ.get(k) for k in ("TELECRM_USER", "TELECRM_PASS", "SHEET_SECRET", "SHEET_WEBHOOK_URL",
+                                           "ZENRAD_KEY", "ZENRAD_URL")]
     try:
         report, code = {"result": "done", **run()}, 0
         report.update(RUN_NOTES)

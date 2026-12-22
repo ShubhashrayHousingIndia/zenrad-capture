@@ -31,6 +31,21 @@ the report says `page_size_back_to_20`. It shares the capture's queue, so the 30
 2.5 hours). Leads new to the Sheet add no call-activity rows; changes to leads already there are logged. It needs
 receiver v7 or later.
 
+## Zenrad database
+
+When the secrets `ZENRAD_URL` and `ZENRAD_KEY` exist, `tools/zenrad_feed.py` also updates the owner's Zenrad database,
+through Zenrad's own import functions:
+
+- Every 30 minutes: the leads that run just read. New leads, and changes of status, lost reason, assignee, project or
+  name. A first call that TeleCRM shows is marked at once.
+- Every night: the calls from the two call exports. Every Sunday: the leads export, with the exact times, and changes the
+  lead list did not show (a reassigned lead without other activity, for example).
+
+It asks Zenrad what it has and sends only what is new or different. It never deletes, an empty value never replaces one
+Zenrad has, notes are never sent, and names go without phone numbers and emails. It refuses a database that is not Zenrad.
+A problem there stops nothing else: the report says "not updated" and why, and Zenrad shows that its data is getting old.
+To stop the feed, delete the two secrets.
+
 ## TeleCRM exports (receiver v10)
 
 `tools/telecrm_export.py` (workflow TeleCRM export) opens TeleCRM's saved export setups as a person would (All Leads >
@@ -74,7 +89,7 @@ access-denied or rate-limit stop during an export switches off the 30-minute cap
 
 ## Safety
 
-- The login and the Sheet secret come from GitHub secrets. Neither is logged.
+- The login, the Sheet secret and the Zenrad key come from GitHub secrets. None is logged.
 - Lead capture and backfill exclude phone, email and call recordings and filter contact details from names and values.
   The separate full exports described above retain every column, in the owner's export Sheet and Drive folder only.
 - The run log and summary show counts only, never lead details.
@@ -87,7 +102,8 @@ access-denied or rate-limit stop during an export switches off the 30-minute cap
    `tools/sheet_receiver.gs`, set the Script Properties `SHARED_SECRET` (32+ random characters) and, for a standalone
    project, `SHEET_ID`. Deploy as a web app: execute as Me, access Anyone.
 2. GitHub: Settings > Secrets and variables > Actions. Add `TELECRM_USER`, `TELECRM_PASS`, `SHEET_WEBHOOK_URL` (the web
-   app URL) and `SHEET_SECRET`.
+   app URL) and `SHEET_SECRET`. For the Zenrad database also `ZENRAD_URL` (the Supabase project URL) and `ZENRAD_KEY` (a
+   secret key made for this job only, in Supabase under Settings > API Keys, so it can be deleted without touching others).
 3. Actions > TeleCRM capture > Run workflow, once by hand. After that it runs on its own.
 4. Every-30-minute timer (recommended): GitHub starts scheduled runs late, often hours apart. In Apps Script add
    `tools/run_timer.gs` as a new script file, set the Script Property `GH_RUN_TOKEN` to a fine-grained GitHub token

@@ -26,8 +26,9 @@ from http.client import HTTPException, HTTPSConnection
 from urllib.parse import unquote, urljoin, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zenrad_feed  # noqa: E402
 from telecrm_capture import (IST, ORIGIN, ROBOTS_PATHS, TRANSIENT, Stop, call_receiver, check_page, check_robots,  # noqa: E402
-                             lead_key, open_leads, parse_when, pause, sign_in_once)
+                             clean_name, lead_key, open_leads, parse_when, pause, sign_in_once)
 
 # (menu item, saved setup name in TeleCRM, tab in the export Sheet)
 EXPORTS = {
@@ -58,6 +59,13 @@ TAB_CELLS = {"leads": 2_600_000, "calls_sim": 900_000, "calls_cdesk": 200_000, "
 PART_BYTES = 8 * 1024 * 1024  # a larger zip is saved in parts, which also keeps each file easy to copy elsewhere
 MAX_PARTS = 50
 ID_BATCH = 500  # lead keys per question to the receiver
+# What Zenrad gets (never notes): its field -> the export's column.
+ZENRAD_LEAD = {"id": "Lead id", "name": "Name", "source": "Lead Source", "project": "Interested Project",
+               "assignee": "Assignee name", "created_at": "Created On", "status": "Status", "lost_reason": "Lost Reason",
+               "status_changed_at": "Status Last Updated On", "first_call": "First Call"}
+ZENRAD_CALL = {"lead_id": "Lead id", "direction": "Call Type", "duration": "Duration(in sec)", "outcome": "Feedback"}
+ZENRAD_CALLS = {"calls_sim": {**ZENRAD_CALL, "call_time": "Call Start Time", "agent": "Caller name"},
+                "calls_cdesk": {**ZENRAD_CALL, "call_time": "Action Created At", "agent": "Action Created By name"}}
 NOT_SET_UP = (": unknown action", ": archive not set up: run setupArchive")  # receiver older than v10, or no Drive yet
 NOTICE_WORD = {"Export Leads": "Leads", "Activity Report": "Report"}  # "Your Leads download (...) is ready for download"
 GROUPS = {"all": list(EXPORTS), "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
@@ -482,6 +490,27 @@ def check_lead_ids(url: str, secret: str, header: list[str], rows: list[list[str
         return {"result": "not checked", "reason": str(e)[:120] if isinstance(e, Stop) else "a column is missing"}
 
 
+def feed_zenrad(key: str, header: list[str], body: list[list[str]], recent: list[list[str]], now: datetime) -> dict | None:
+    """Send calls (every night) and leads (on Sundays) to Zenrad when that is set up. Never stops the export."""
+    fields = ZENRAD_LEAD if key == "leads" else ZENRAD_CALLS.get(key)
+    if not fields or not (os.environ.get("ZENRAD_URL") and os.environ.get("ZENRAD_KEY")):
+        return None
+    if not set(fields.values()) <= set(header):
+        return {"result": "not updated", "reason": "a column Zenrad needs is missing from the export"}
+    at = {name: header.index(col) for name, col in fields.items()}
+    dates = [name for name in ("created_at", "status_changed_at", "first_call", "call_time") if name in at]
+    rows = []
+    for row in recent if key == "leads" else body:
+        item = {name: row[i] for name, i in at.items()}
+        for name in dates:
+            moment = parse_when(item[name])
+            item[name] = moment.isoformat() if moment else ""
+        rows.append(item)
+    if key == "leads":
+        return zenrad_feed.feed_leads("telecrm_export", rows, clean_name)
+    return zenrad_feed.feed_calls("telecrm_export", rows, now)
+
+
 def deliver(key: str, path: str, url: str, secret: str, now: datetime) -> dict:
     """Check one downloaded export, save the complete file, and only then replace its tab with the recent rows."""
     tab = EXPORTS[key][2]
@@ -497,6 +526,9 @@ def deliver(key: str, path: str, url: str, secret: str, now: datetime) -> dict:
                full_rows=len(body), file=saved or "", note=note)
     # Leads in Zenrad_Leads were all active lately, so compare with the recent rows: an old twin would only blur a key.
     ids = {"lead_id_check": check_lead_ids(url, secret, header, rows)} if key == "leads" else {}
+    zenrad = feed_zenrad(key, header, body, rows, now)
+    if zenrad:
+        ids["zenrad"] = zenrad
     return {"result": "copied", "rows": len(rows), "columns": len(header), "sheet_rows": res.get("rows"),
             "rows_in_file": len(body), "saved_file": saved, "note": note, **({"file_from_day": oldest} if oldest else {}), **ids}
 
@@ -549,7 +581,8 @@ def run(which: list[str]) -> dict:
 
 def main() -> int:
     which = GROUPS.get(os.environ.get("EXPORT_WHICH", "all").strip(), GROUPS["all"])
-    secrets = [os.environ.get(k) for k in ("TELECRM_USER", "TELECRM_PASS", "SHEET_SECRET", "SHEET_WEBHOOK_URL")]
+    secrets = [os.environ.get(k) for k in ("TELECRM_USER", "TELECRM_PASS", "SHEET_SECRET", "SHEET_WEBHOOK_URL",
+                                           "ZENRAD_KEY", "ZENRAD_URL")]
     try:
         report, code = {"result": "done", **run(which)}, 0
         if any(r["result"] != "copied" for r in report["exports"].values()):  # a skipped export must not look like success
