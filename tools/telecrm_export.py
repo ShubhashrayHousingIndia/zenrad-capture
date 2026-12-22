@@ -27,7 +27,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from telecrm_capture import (IST, ORIGIN, ROBOTS_PATHS, TRANSIENT, Stop, call_receiver, check_page, check_robots,  # noqa: E402
-                             open_leads, pause, sign_in_once)
+                             lead_key, open_leads, parse_when, pause, sign_in_once)
 
 # (menu item, saved setup name in TeleCRM, tab in the export Sheet)
 EXPORTS = {
@@ -57,6 +57,7 @@ RECENT_BY = {"leads": ("Last Activity On", "Created On"), **{key: (col,) for key
 TAB_CELLS = {"leads": 2_600_000, "calls_sim": 900_000, "calls_cdesk": 200_000, "notes": 200_000}
 PART_BYTES = 8 * 1024 * 1024  # a larger zip is saved in parts, which also keeps each file easy to copy elsewhere
 MAX_PARTS = 50
+ID_BATCH = 500  # lead keys per question to the receiver
 NOT_SET_UP = (": unknown action", ": archive not set up: run setupArchive")  # receiver older than v10, or no Drive yet
 NOTICE_WORD = {"Export Leads": "Leads", "Activity Report": "Report"}  # "Your Leads download (...) is ready for download"
 GROUPS = {"all": list(EXPORTS), "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
@@ -450,6 +451,37 @@ def send(url: str, secret: str, tab: str, header: list[str], body: list[list[str
                                        "columns": len(header), "exported_at": exported_at, **about})
 
 
+def lead_keys(header: list[str], rows: list[list[str]]) -> dict[str, str]:
+    """Each lead's key exactly as the 30-minute capture makes it, with its TeleCRM ID. TeleCRM's list shows Created On to
+    the minute and sometimes to the second, so both are tried. A key that fits two leads proves nothing and is left out."""
+    name, created, source, lead_id = (header.index(c) for c in ("Name", "Created On", "Lead Source", "Lead id"))
+    owners: dict[str, set[str]] = {}
+    for row in rows:
+        when = parse_when(row[created])
+        if when and row[lead_id].strip():
+            for shown in {when.replace(second=0), when}:
+                owners.setdefault(lead_key(row[name], shown.isoformat(), row[source]), set()).add(row[lead_id].strip().lower())
+    return {key: next(iter(ids)) for key, ids in owners.items() if len(ids) == 1}
+
+
+def check_lead_ids(url: str, secret: str, header: list[str], rows: list[list[str]]) -> dict:
+    """The weekly check the owner chose (21 Dec 2026): do the IDs in Zenrad_Leads agree with TeleCRM's own export? It only
+    reads and counts. A disagreement is for a person to look at; nothing is corrected here, and a check that cannot run
+    never stops the export."""
+    try:
+        expected = lead_keys(header, rows)
+        keys, agree, differ = list(expected), 0, 0
+        for i in range(0, len(keys), ID_BATCH):
+            have = call_receiver(url, secret, {"action": "ids", "keys": keys[i:i + ID_BATCH]}).get("ids") or {}
+            for key, lead_id in have.items():
+                same = str(lead_id).strip().lower() == expected.get(key)
+                agree, differ = agree + same, differ + (not same)
+        return {"result": "all agree" if agree and not differ else "look at the differences" if differ else "nothing to compare",
+                "agree": agree, "differ": differ}
+    except (Stop, ValueError) as e:  # ValueError: a column the key needs is no longer in the export
+        return {"result": "not checked", "reason": str(e)[:120] if isinstance(e, Stop) else "a column is missing"}
+
+
 def deliver(key: str, path: str, url: str, secret: str, now: datetime) -> dict:
     """Check one downloaded export, save the complete file, and only then replace its tab with the recent rows."""
     tab = EXPORTS[key][2]
@@ -463,8 +495,10 @@ def deliver(key: str, path: str, url: str, secret: str, now: datetime) -> dict:
             "size cap reached: only the newest rows" if capped else "last %d days" % KEEP_DAYS)
     res = send(url, secret, tab, header, rows, now.isoformat(timespec="seconds"),
                full_rows=len(body), file=saved or "", note=note)
+    # Leads in Zenrad_Leads were all active lately, so compare with the recent rows: an old twin would only blur a key.
+    ids = {"lead_id_check": check_lead_ids(url, secret, header, rows)} if key == "leads" else {}
     return {"result": "copied", "rows": len(rows), "columns": len(header), "sheet_rows": res.get("rows"),
-            "rows_in_file": len(body), "saved_file": saved, "note": note, **({"file_from_day": oldest} if oldest else {})}
+            "rows_in_file": len(body), "saved_file": saved, "note": note, **({"file_from_day": oldest} if oldest else {}), **ids}
 
 
 def run(which: list[str]) -> dict:
