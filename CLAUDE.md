@@ -14,6 +14,8 @@ systems, personal data or secrets to any file, commit message or log.
   complete file is saved and checked.
   On 22 Dec 2026 the owner approved sending leads and calls to their own Zenrad database (`tools/zenrad_feed.py`): never
   notes, phone numbers or emails, never a delete, and nothing beyond Zenrad's own import functions without a new yes.
+  On 23 Dec 2026 the owner approved copying what their Meta ads cost into their own Zenrad (`tools/meta_ads.py`): read-only, from
+  graph.facebook.com alone, the key only in a header and only as a GitHub secret, never a name, an account or an amount in a log.
 - Never guess TeleCRM fields; look first, with the owner's yes.
 - Do not change TeleCRM, the Google Sheet receiver or the schedule without the owner's yes.
 - Keep replies short and plain.

@@ -1,0 +1,33 @@
+name: Meta ad costs
+
+# What the owner's Meta ads cost, into their own Zenrad (approved 23 Dec 2026). It follows every TeleCRM capture, so about
+# every 30 minutes, and does not touch it: a problem here stops nothing there. Without the secret META_TOKEN it does nothing.
+on:
+  workflow_run:
+    workflows: ["TeleCRM capture"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: meta-ads
+  cancel-in-progress: false
+
+jobs:
+  costs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30   # the first run fetches every day since the first leads
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Copy the ad costs
+        env:
+          META_TOKEN: ${{ secrets.META_TOKEN }}
+          META_ACCOUNTS: ${{ secrets.META_ACCOUNTS }}
+          ZENRAD_SITE: ${{ secrets.ZENRAD_SITE }}
+          ZENRAD_SITE_KEY: ${{ secrets.ZENRAD_SITE_KEY }}
+        run: python tools/meta_ads.py

@@ -31,6 +31,13 @@ the report says `page_size_back_to_20`. It shares the capture's queue, so the 30
 2.5 hours). Leads new to the Sheet add no call-activity rows; changes to leads already there are logged. It needs
 receiver v7 or later.
 
+## Ad costs
+
+`tools/meta_ads.py` (workflow "Meta ad costs", after every capture) copies what the owner's Meta ads cost, per ad and day, into Zenrad on
+Cloudflare. It only reads, with a key that has nothing more than Meta's `ads_read` permission. Secrets: `META_TOKEN` (the key) and
+`META_ACCOUNTS` (the ad accounts, digits only, separated by commas). Without them it does nothing. A refused key is tried once a day, or at
+once when the workflow is started by hand; Zenrad shows what is wrong. Logs show counts only: no account, campaign or ad names, no amounts.
+
 ## Zenrad database
 
 When the secrets `ZENRAD_URL` and `ZENRAD_KEY` exist, `tools/zenrad_feed.py` also updates the owner's Zenrad database,
