@@ -89,6 +89,36 @@ class Case(unittest.TestCase):
         self.assertEqual((zenrad.rows["2026-12-22", "1111111", "other"]["spend"], zenrad.rows["2026-12-23", "1111111", "other"]["spend"]), (4948, 0))
         self.assertEqual(zenrad.done, [{"ok": True, "full": False, "changed": 5}])
 
+    def test_only_people_who_sent_a_form_count_as_leads(self):
+        def leads(**actions):
+            return ads.ad_row("1", ad("2026-12-22", actions=[{"action_type": k.replace("__", "."), "value": v} for k, v in actions.items()]))["leads"]
+        self.assertEqual(leads(leadgen__other="4", lead="9", offsite_conversion__fb_pixel_lead="5"), 4)
+        self.assertEqual(leads(onsite_conversion__lead_grouped="4", lead="9"), 4)
+        self.assertEqual(leads(lead="9", offsite_conversion__fb_pixel_lead="5"), 4)  # Meta renamed the form leads: its total without the pixel
+        self.assertEqual(leads(offsite_conversion__fb_pixel_lead="5"), 0)
+
+    def test_an_app_secret_signs_the_questions_and_stays_here(self):
+        meta = FakeMeta([ad("2026-12-22")])
+        self.go(meta, FakeZenrad(self.RECENT), env={**ENV, "META_APP_SECRET": "s3cret"})
+        self.assertTrue(all(len(q["appsecret_proof"]) == 64 and "s3cret" not in url.geturl() for url, q, _ in meta.asked))
+
+    def test_an_account_the_key_may_not_read_does_not_stop_the_others(self):
+        class Half(FakeMeta):
+            def __call__(self, req, timeout):
+                if "2222222" in req.full_url:
+                    raise refusal(100, 33)
+                return super().__call__(req, timeout)
+        zenrad = FakeZenrad(self.RECENT)
+        report = self.go(Half([ad("2026-12-22")]), zenrad)
+        self.assertEqual((report["result"], report["accounts_closed"], len(zenrad.rows)), ("updated", 1, 2))
+        self.assertEqual((zenrad.done[0]["ok"], zenrad.done[0]["error"]), (True, "The key may not read 1 of the 2 ad accounts, so their costs are missing"))
+        report = self.go(FakeMeta(fail=lambda *_: refusal(200)), FakeZenrad(self.RECENT))
+        self.assertEqual((report["result"], "may not read this ad account" in report["reason"]), ("not updated", True))
+
+    def test_a_run_by_hand_fetches_everything(self):
+        report = self.go(FakeMeta([ad("2026-12-22")]), FakeZenrad(self.RECENT), by_hand=True)
+        self.assertEqual((report["result"], report["days_since"]), ("updated", ads.FIRST_DAY.isoformat()))
+
     def test_the_key_is_only_ever_in_the_header(self):
         meta = FakeMeta([ad("2026-12-2%d" % d, str(n)) for d in (1, 2, 3) for n in range(3)])
         with patch("builtins.print") as said:
@@ -114,12 +144,14 @@ class Case(unittest.TestCase):
         self.assertEqual(len(zenrad.rows), 4)
 
     def test_problems_are_named_without_details(self):
-        for error, words in ((refusal(190, http=401), "refused the key"), (refusal(200, http=403), "may not read"), (refusal(4), "slow down"), (refusal(613), "slow down"),
-                             (refusal(2635), "needs an update"), (refusal(100), "error 100"), (OSError(TOKEN), "could not reach Meta (OSError)")):
+        # an account that may not be read is no reason not to try the other one
+        for error, words, asked in ((lambda: refusal(190, http=401), "refused the key", 1), (lambda: refusal(200, http=403), "may not read", 2), (lambda: refusal(4), "slow down", 1),
+                                    (lambda: refusal(613), "slow down", 1), (lambda: refusal(2635), "needs an update", 1), (lambda: refusal(100), "META_APP_SECRET", 1),
+                                    (lambda: refusal(368), "error 368", 1), (lambda: OSError(TOKEN), "could not reach Meta (OSError)", 1)):
             zenrad = FakeZenrad(self.RECENT)
-            report = self.go(FakeMeta([ad("2026-12-22")], fail=lambda s, q, e=error: e), zenrad)
+            report = self.go(FakeMeta([ad("2026-12-22")], fail=lambda s, q, e=error: e()), zenrad)
             with self.subTest(words=words):
-                self.assertEqual((report["result"], words in report["reason"], report["requests"]), ("not updated", True, 1))
+                self.assertEqual((report["result"], words in report["reason"], report["requests"]), ("not updated", True, asked))
                 self.assertEqual((zenrad.done[0]["ok"], TOKEN in json.dumps([report, zenrad.done])), (False, False))
 
     def test_a_refused_key_is_not_tried_again_and_again(self):

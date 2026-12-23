@@ -28,6 +28,7 @@ jobs:
         env:
           META_TOKEN: ${{ secrets.META_TOKEN }}
           META_ACCOUNTS: ${{ secrets.META_ACCOUNTS }}
+          META_APP_SECRET: ${{ secrets.META_APP_SECRET }}
           ZENRAD_SITE: ${{ secrets.ZENRAD_SITE }}
           ZENRAD_SITE_KEY: ${{ secrets.ZENRAD_SITE_KEY }}
         run: python tools/meta_ads.py

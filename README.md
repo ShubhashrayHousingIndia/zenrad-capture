@@ -35,7 +35,8 @@ receiver v7 or later.
 
 `tools/meta_ads.py` (workflow "Meta ad costs", after every capture) copies what the owner's Meta ads cost, per ad and day, into Zenrad on
 Cloudflare. It only reads, with a key that has nothing more than Meta's `ads_read` permission. Secrets: `META_TOKEN` (the key) and
-`META_ACCOUNTS` (the ad accounts, digits only, separated by commas). Without them it does nothing. A refused key is tried once a day, or at
+`META_ACCOUNTS` (the ad accounts, digits only, separated by commas); `META_APP_SECRET` only if the Meta app asks for it. Without them it does nothing.
+Only people who sent a lead form count as leads, not the website's pixel. A run started by hand fetches every day again. A refused key is tried once a day, or at
 once when the workflow is started by hand; Zenrad shows what is wrong. Logs show counts only: no account, campaign or ad names, no amounts.
 
 ## Zenrad database

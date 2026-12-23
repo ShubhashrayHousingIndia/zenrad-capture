@@ -6,13 +6,16 @@ no account, campaign or ad names, and no amounts.
 
     META_TOKEN                      the read-only key
     META_ACCOUNTS                   the ad accounts, digits only, separated by commas
+    META_APP_SECRET                 only if the Meta app asks for it: signs every question (appsecret_proof)
     ZENRAD_SITE, ZENRAD_SITE_KEY    Zenrad on Cloudflare (see zenrad_feed.py)
 
 Every run fetches the last few days. Once a day it fetches the last four weeks again, because Meta may correct its numbers for 28
-days. The first run fetches everything since FIRST_DAY.
+days. The first run, and every run started by hand, fetches everything since FIRST_DAY.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -37,11 +40,17 @@ TIMEOUT_S, PAUSE_S = 60, 1
 BUSY_PERCENT = 75                     # stop well before Meta's own limit
 SLOW_DOWN = {4, 17, 32, 613, 80000, 80003, 80004}  # Meta: too many requests
 FIELDS = "campaign_name,adset_name,ad_id,ad_name,spend,impressions,inline_link_clicks,actions,account_currency"
-ACTIONS = {"leads": "lead", "calls": "click_to_call_native_call_placed", "chats": "onsite_conversion.messaging_conversation_started_7d"}
+ACTIONS = {"calls": "click_to_call_native_call_placed", "chats": "onsite_conversion.messaging_conversation_started_7d"}
+FORM_LEADS = ("leadgen.other", "onsite_conversion.lead_grouped")  # people who sent a lead form; Meta has renamed this before
+ALL_LEADS, PIXEL_LEADS = "lead", "offsite_conversion.fb_pixel_lead"
 
 
 class Stop(Exception):
     """Why the costs were not fetched. Never holds the key, an account or a name."""
+
+
+class NoAccess(Stop):
+    """The key may not read this ad account; it may still read the others."""
 
 
 class TooMuch(Exception):
@@ -49,10 +58,11 @@ class TooMuch(Exception):
 
 
 class Meta:
-    def __init__(self, token: str):
+    def __init__(self, token: str, secret: str = ""):
         if not re.fullmatch(r"[A-Za-z0-9_|-]{40,1000}", token):
             raise Stop("META_TOKEN does not look like a Meta key")
         self.headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+        self.proof = {"appsecret_proof": hmac.new(secret.encode(), token.encode(), hashlib.sha256).hexdigest()} if secret else {}
         self.open = urllib.request.build_opener(zenrad_feed.NoRedirect).open
         self.requests, self.busy = 0, 0
 
@@ -61,7 +71,7 @@ class Meta:
         if self.requests:
             time.sleep(PAUSE_S)
         self.requests += 1
-        req = urllib.request.Request(API + path + "?" + urlencode(query), headers=self.headers)
+        req = urllib.request.Request(API + path + "?" + urlencode({**query, **self.proof}), headers=self.headers)
         try:
             with self.open(req, timeout=TIMEOUT_S) as resp:
                 self.note(resp.headers)
@@ -84,8 +94,10 @@ class Meta:
             return Stop("Meta asked to slow down; the next run tries again")
         if code in (1, 2) or sub == 1487534:
             return TooMuch("Meta could not answer for so many days at once")
-        if code in (10, 200, 294):
-            return Stop("the key may not read this ad account (give it access to the account, and the ads_read permission)")
+        if code in (10, 200, 294) or (code, sub) == (100, 33):
+            return NoAccess("the key may not read this ad account (give it access to the account, and the ads_read permission)")
+        if code == 100:
+            return Stop("Meta did not accept the question (if the Meta app asks for an app secret, save it as META_APP_SECRET)")
         if code == 2635:
             return Stop("this version of Meta's interface is over: the program needs an update")
         return Stop("Meta answered with error %d" % code if code else "Meta answered HTTP %d" % http)
@@ -101,7 +113,7 @@ class Meta:
         """All rows, one per day. Pages are asked for by cursor: Meta's own "next" address would hold the key."""
         rows, after = [], None
         for _ in range(MAX_PAGES):
-            query = {"level": level, "fields": fields, "time_increment": 1, "limit": PAGE,
+            query = {"level": level, "fields": fields, "time_increment": 1, "limit": PAGE, "use_account_attribution_setting": "true",
                      "time_range": json.dumps({"since": first.isoformat(), "until": last.isoformat()})}
             answer = self.get("act_%s/insights" % account, **query, **({"after": after} if after else {}))
             if not isinstance(answer.get("data"), list):
@@ -128,13 +140,21 @@ def count(text) -> int:
         raise Stop("Meta's answer has changed") from None
 
 
+def form_leads(actions: dict) -> int:
+    """People who sent a lead form. Meta's own total also counts the website's pixel, so the same person can be in it twice."""
+    for name in FORM_LEADS:
+        if name in actions:
+            return count(actions[name])
+    return max(0, count(actions.get(ALL_LEADS)) - count(actions.get(PIXEL_LEADS)))
+
+
 def ad_row(account: str, row: dict) -> dict:
     actions = {str(a.get("action_type")): a.get("value") for a in row.get("actions") or []}
     return {"day": row["date_start"], "account": account, "ad_id": str(row["ad_id"]),
             "campaign": " ".join(str(row.get("campaign_name") or "").split())[:200], "ad_set": " ".join(str(row.get("adset_name") or "").split())[:200],
             "ad": " ".join(str(row.get("ad_name") or "").split())[:200], "spend": paise(row.get("spend")),
             "impressions": count(row.get("impressions")), "clicks": count(row.get("inline_link_clicks")),
-            **{k: count(actions.get(name)) for k, name in ACTIONS.items()}}
+            "leads": form_leads(actions), **{k: count(actions.get(name)) for k, name in ACTIONS.items()}}
 
 
 def days_of(meta: Meta, account: str, first: date, last: date) -> list[dict]:
@@ -162,10 +182,10 @@ def days_of(meta: Meta, account: str, first: date, last: date) -> list[dict]:
     return rows
 
 
-def spans(state: dict, now: datetime) -> tuple[list[tuple[date, date]], bool]:
+def spans(state: dict, now: datetime, everything: bool = False) -> tuple[list[tuple[date, date]], bool]:
     """Which days to fetch, the newest first, and whether that covers everything Meta may still correct."""
     today = now.astimezone(IST).date()
-    full_at = zenrad_feed.when(state.get("full_at"))
+    full_at = None if everything else zenrad_feed.when(state.get("full_at"))
     if full_at and now - full_at < FULL_EVERY:
         return [(today - timedelta(days=RECENT_DAYS - 1), today)], False
     first = FIRST_DAY if not full_at else min(today - timedelta(days=FULL_DAYS), full_at.astimezone(IST).date() - timedelta(days=FULL_DAYS))
@@ -194,21 +214,29 @@ def run(now: datetime | None = None, by_hand: bool = False) -> dict:
         failed_at = zenrad_feed.when(state.get("failed_at"))
         if not by_hand and failed_at and now - failed_at < FULL_EVERY and str(state.get("error") or "").startswith(REFUSED):
             return {"result": "waiting for a new key"}
-        meta = Meta(token)
-        todo, full = spans(state, now)
+        meta = Meta(token, os.environ.get("META_APP_SECRET", "").strip())
+        todo, full = spans(state, now, by_hand)
+        closed = []  # accounts the key may not read: the others are fetched all the same, and Zenrad says that some are missing
         try:
             for first, last in todo:
-                for account in ids:
+                for account in [a for a in ids if a not in closed]:
                     if meta.busy > BUSY_PERCENT:
                         raise Stop("Meta asked to slow down; the next run tries again")
-                    rows = days_of(meta, account, first, last)
+                    try:
+                        rows = days_of(meta, account, first, last)
+                    except NoAccess:
+                        closed.append(account)
+                        if len(closed) == len(ids):
+                            raise
+                        continue
                     for i in range(0, len(rows), SEND_ROWS):
                         done["changed"] += int(zenrad.ask("ads", {"rows": rows[i:i + SEND_ROWS]})["changed"])
                     done["ad_days"] += len(rows)
         finally:
             done["requests"] = meta.requests
-        zenrad.ask("ads-done", {"ok": True, "full": full, "changed": done["changed"]})
-        return {"result": "updated", "days_since": todo[-1][0].isoformat(), **done}
+        missing = {"error": "The key may not read %d of the %d ad accounts, so their costs are missing" % (len(closed), len(ids))} if closed else {}
+        zenrad.ask("ads-done", {"ok": True, "full": full, "changed": done["changed"], **missing})
+        return {"result": "updated", "days_since": todo[-1][0].isoformat(), **done, **({"accounts_closed": len(closed)} if closed else {})}
     except Exception as e:  # anything unexpected is named by its kind only: its text could hold what Meta sent
         reason = str(e) if isinstance(e, (Stop, zenrad_feed.FeedError)) else "unexpected problem (%s)" % type(e).__name__
         if zenrad is not None:
