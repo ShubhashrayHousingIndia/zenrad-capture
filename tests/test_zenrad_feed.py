@@ -384,7 +384,7 @@ class HookTests(FeedCase):
         self.enterContext(patch.object(feed.Zenrad, "ask", side_effect=site.ask))
         records = {"k1": {"Name": "Asha", "Status": "Fresh", "Created On": "2026-12-20T10:05:00+05:30", "TeleCRM ID": A, "Lead Type": "Hot",
                           "Facebook Campaign": "Camp A", "Next Follow-up On": "2026-12-23T10:00:00+05:30", "Site Visit Done Date": "",
-                          "Last Incoming WhatsApp On": "2026-12-21T12:31:00+05:30"}}
+                          "Last Incoming WhatsApp On": "2026-12-21T12:31:00+05:30", "Last Call": "2026-12-21T13:00:05+05:30"}}
         with patch.object(capture, "call_receiver", return_value={"ok": True, "ids": {"k1": A}}):
             capture.feed_zenrad("url", "secret", records)
         header = [*export.ZENRAD_LEAD.values(), "Rating", "Capture Frequency", "Next Follow-up On", "Site Visit Done Date", "Captured On", "Last Incoming WhatsApp On"]
@@ -392,8 +392,9 @@ class HookTests(FeedCase):
                 "Site Visit Done Date": "21/12/2026 05:40 pm", "Captured On": "21/12/2026 09:00:00", "Last Incoming WhatsApp On": "_"}.get(col, "") for col in header]
         self.assertEqual(export.feed_zenrad("leads", header, [row], [row], NOW)["result"], "updated")
         first, second = site.sent("leads")
-        self.assertEqual({k: first[k] for k in ("lead_type", "campaign", "follow_up_at", "whatsapp_in_at")},
-                         {"lead_type": "Hot", "campaign": "Camp A", "follow_up_at": "2026-12-23T04:30:00Z", "whatsapp_in_at": "2026-12-21T07:01:00Z"})
+        self.assertEqual({k: first[k] for k in ("lead_type", "campaign", "follow_up_at", "whatsapp_in_at", "live_last_call_at")},
+                         {"lead_type": "Hot", "campaign": "Camp A", "follow_up_at": "2026-12-23T04:30:00Z", "whatsapp_in_at": "2026-12-21T07:01:00Z",
+                          "live_last_call_at": "2026-12-21T07:30:05Z"})
         self.assertEqual((second["rating"], second["visit_done_at"], "captures" in second), ("3", "2026-12-21T12:10:00Z", False))
         self.assertEqual((second["enquired_at"], "whatsapp_in_at" in second), ("2026-12-21T03:30:00Z", False))
 
