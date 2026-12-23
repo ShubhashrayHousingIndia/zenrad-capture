@@ -85,6 +85,10 @@ class FakeSite(FakeZenrad):
             return {"leads_changed": len(body["leads"]), "calls_changed": len(body["calls"])}
         if path == "first-calls":
             return {"changed": len(body["marks"])}
+        if path == "whatsapp":
+            if self.fail and self.fail[0] == path:
+                raise feed.FeedError(self.fail[1])
+            return {"changed": sum(len(s["ids"]) for s in body["sends"])}
         self.synced.append(body)
 
     def sent(self, table):
@@ -390,6 +394,35 @@ class HookTests(FeedCase):
         self.assertEqual({k: first[k] for k in ("lead_type", "campaign", "follow_up_at")}, {"lead_type": "Hot", "campaign": "Camp A", "follow_up_at": "2026-12-23T04:30:00Z"})
         self.assertEqual((second["rating"], second["visit_done_at"], "captures" in second), ("3", "2026-12-21T12:10:00Z", False))
         self.assertEqual((second["enquired_at"], "whatsapp_in_at" in second), ("2026-12-21T03:30:00Z", False))
+
+    def test_whatsapp_messages_to_many_go_to_the_site_only(self):
+        header = [*export.ZENRAD_LEAD.values(), "Batch Names", "Last Outgoing WhatsApp On"]
+        rows = [[{"Lead id": i, "Created On": "20/12/2026 10:05:30", "Batch Names": "Some form,@big_day-bulk-messaging-at-10-12-2026-08-01-30-221",
+                  "Last Outgoing WhatsApp On": "10/12/2026 08:01:33"}.get(col, "") for col in header] for i in (A, B)]
+        for fail, added in ((None, 2), (("whatsapp", "Zenrad answered HTTP 500"), "Zenrad answered HTTP 500")):
+            site, old = FakeSite(fail=fail), FakeZenrad()
+            with patch.dict(os.environ, {"ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}), patch.object(
+                    feed.Zenrad, "ask", autospec=True, side_effect=lambda z, path, body=None: (site if isinstance(z, feed.OnCloudflare) else old).ask(path, body)):
+                report = export.feed_zenrad("leads", header, rows, rows[:1], NOW)
+            self.assertEqual((report["cloudflare"]["result"], report["cloudflare"]["whatsapp_lists_added"]), ("updated", added))
+            self.assertNotIn("whatsapp_lists_added", report["supabase"])
+            self.assertEqual([body for path, body in site.asked if path == "whatsapp"], [{"sends": [
+                {"batch": "@big_day-bulk-messaging-at-10-12-2026-08-01-30-221", "name": "big_day", "part": None, "sent_at": "2026-12-10T02:31:30Z", "ids": [A, B]}]}])
+
+    def test_names_of_messages_and_when_they_went_out(self):
+        ids = ["%024x" % i for i in range(40)]
+        noon = datetime(2026, 12, 3, 12, 0, tzinfo=feed.INDIA)
+        rows = [(i, "@bulk-messaging-at-03-12-2026-again-2", noon.replace(minute=k % 20, hour=9 if k == 0 else 12)) for k, i in enumerate(ids)]
+        rows += [(A, "after_visit-bulk-messaging-at-31-02-2026,bulk-messaging-at-03-12-2020,A form,, ", None), ("x", "@y-bulk-messaging-at-03-12-2026", None), (B, None, None)]
+        rows += [(A, "@bulk-messaging-03-12-2026-one", None)]
+        found = feed.bulk_sends(rows, NOW)
+        self.assertEqual([(s["name"], s["part"], s["sent_at"], len(s["ids"])) for s in found], [(None, "-one", "2026-12-02T18:30:00Z", 1), (None, "-again-2", "2026-12-03T06:31:00Z", 40)])
+
+    def test_a_long_list_goes_in_parts(self):
+        site = feed.OnCloudflare(SITE, SITE_KEY)
+        with patch.object(feed, "SEND_IDS", 3), patch.object(site, "ask", side_effect=lambda path, body: {"changed": sum(len(s["ids"]) for s in body["sends"])}) as ask:
+            self.assertEqual(site.bulk([{"batch": "a", "ids": [1, 2]}, {"batch": "b", "ids": [3, 4, 5, 6]}]), 6)
+        self.assertEqual([[(s["batch"], s["ids"]) for s in call.args[1]["sends"]] for call in ask.call_args_list], [[("a", [1, 2]), ("b", [3])], [("b", [4, 5, 6])]])
 
     def test_capture_uses_the_ids_the_sheet_knows(self):
         db = self.db()

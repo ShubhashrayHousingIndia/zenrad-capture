@@ -47,7 +47,8 @@ through Zenrad's own import functions:
 - After every run: the leads that run just read. New leads, and changes of status, lost reason, assignee, project or
   name. A first call that TeleCRM shows is marked at once.
 - Every night: the calls from the two call exports. Every Sunday: the leads export, with the exact times, and changes the
-  lead list did not show (a reassigned lead without other activity, for example).
+  lead list did not show (a reassigned lead without other activity, for example). The Cloudflare one also gets who was in the list of
+  which WhatsApp message to many (from "Batch Names"): the message's name and time and the lead IDs, never a text or a number.
 
 An older lead whose TeleCRM ID the Sheet does not know yet is updated only when exactly one lead in Zenrad has the same
 creation minute, name and source; the others wait for the Sunday export.

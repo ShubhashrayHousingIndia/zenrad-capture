@@ -32,6 +32,10 @@ SEND_LEADS, SEND_CALLS = 500, 1500  # rows per import
 CALL_DAYS, MAX_CALL_DAYS = 10, 120  # calls are compared this far back, further when Zenrad has fallen behind
 FIND_LEADS, FIND_MINUTES = 400, 20   # leads without an ID looked up per run; creation minutes per question
 TIMEOUT_S = 60
+# TeleCRM's name for a WhatsApp message to many: "@<its name>-bulk-messaging-at-<day>-<month>-<year>[-<hour>-<minute>-<second>-<number>]<more>"
+BULK_RX = re.compile(r"@?(.*?)[-_ ]*bulk-messaging(?:-at)?-(\d\d)-(\d\d)-(\d{4})(?:-(\d\d)-(\d\d)-(\d\d)-\d+)?(.*)", re.I | re.S)
+INDIA = timezone(timedelta(hours=5, minutes=30))
+BULK_DAYS, SEND_IDS = 100, 15000   # how old a message may be to be sent again; leads per question
 
 
 class FeedError(Exception):
@@ -205,6 +209,19 @@ class OnCloudflare(Zenrad):
     def mark(self, marks: list[dict]) -> int:
         return int(self.ask("first-calls", {"marks": marks})["changed"])
 
+    def bulk(self, sends: list[dict]) -> int:
+        """Who was in the list of which WhatsApp message to many. In parts: a long list goes on in the next question."""
+        parts, room = [[]], SEND_IDS
+        for one in sends:
+            ids = one["ids"]
+            while ids:
+                if room == 0 or len(parts[-1]) == 200:
+                    parts.append([])
+                    room = SEND_IDS
+                parts[-1].append({**one, "ids": ids[:room]})
+                ids, room = ids[room:], room - len(ids[:room])
+        return sum(int(self.ask("whatsapp", {"sends": part})["changed"]) for part in parts if part)
+
     def record(self, adapter: str, ok: bool, done: dict, error: str | None = None) -> None:
         self.ask("sync", {"adapter": adapter, "ok": ok, "leads": done["leads"], "calls": done["calls"], "error": error})
 
@@ -362,6 +379,38 @@ def call_changes(rows: list[dict], have: dict[str, dict]) -> tuple[list[dict], d
     return out, counts
 
 
+def bulk_sends(rows: list[tuple[str, str, datetime | None]], now: datetime) -> list[dict]:
+    """The WhatsApp messages to many of the last weeks, from (lead ID, its batch names, its last outgoing WhatsApp message). A name
+    without a time: the message went out when the first of its leads (after the earliest 5%) got one on that day."""
+    ids, outs, about = {}, {}, {}
+    for lead_id, batches, out in rows:
+        if not LEAD_ID.fullmatch(lead_id or ""):
+            continue
+        for batch in {" ".join(part.split()) for part in str(batches or "").split(",")}:
+            if batch not in about:
+                found, about[batch] = BULK_RX.fullmatch(batch), None
+                if found and len(batch) <= 300:
+                    name, day, month, year, hour, minute, second, more = found.groups()
+                    try:
+                        sent = datetime(int(year), int(month), int(day), int(hour or 0), int(minute or 0), int(second or 0), tzinfo=INDIA)
+                    except ValueError:
+                        continue
+                    if now - timedelta(days=BULK_DAYS) <= sent <= now:
+                        about[batch] = {"batch": batch, "name": name.strip()[:200] or None, "part": more.strip()[:200] or None, "sent": sent, "timed": bool(hour)}
+            if about[batch]:
+                ids.setdefault(batch, set()).add(lead_id)
+                if out and out.astimezone(INDIA).date() == about[batch]["sent"].date():
+                    outs.setdefault(batch, []).append(out)
+    result = []
+    for batch, members in ids.items():
+        one = about[batch]
+        times = sorted(outs.get(batch, []))
+        if not one["timed"] and len(times) >= 20:
+            one["sent"] = times[len(times) // 20]
+        result.append({"batch": batch, "name": one["name"], "part": one["part"], "sent_at": stamp(one["sent"]), "ids": sorted(members)})
+    return sorted(result, key=lambda one: (one["sent_at"], one["batch"]))
+
+
 def places() -> list[tuple[str, type[Zenrad], str, str]]:
     """The databases that are set up: name, kind, address, key."""
     kinds = (("supabase", Zenrad, "ZENRAD_URL", "ZENRAD_KEY"), ("cloudflare", OnCloudflare, "ZENRAD_SITE", "ZENRAD_SITE_KEY"))
@@ -395,7 +444,7 @@ def feed_one(adapter: str, work, kind: type[Zenrad], url: str, key: str) -> dict
         return {"result": "not updated", "reason": reason}
 
 
-def feed_leads(adapter: str, rows: list[dict], clean_name, from_list: bool = False) -> dict:
+def feed_leads(adapter: str, rows: list[dict], clean_name, from_list: bool = False, sends: list[dict] | None = None) -> dict:
     def work(zenrad: Zenrad):
         usable = {row["id"]: row for row in rows if LEAD_ID.fullmatch(row.get("id") or "")}
         no_id = [row for row in rows if not LEAD_ID.fullmatch(row.get("id") or "")]
@@ -407,8 +456,14 @@ def feed_leads(adapter: str, rows: list[dict], clean_name, from_list: bool = Fal
         marks = first_call_marks(leads, have)
         for i in range(0, len(marks), SEND_LEADS):
             done["leads"] += zenrad.mark(marks[i:i + SEND_LEADS])
-        return done, {"leads_new_to_zenrad": len(usable) - len(have), "first_calls_marked": len(marks),
-                      "without_telecrm_id": len(no_id) - len(found), "found_by_name_and_minute": len(found)}
+        report = {"leads_new_to_zenrad": len(usable) - len(have), "first_calls_marked": len(marks),
+                  "without_telecrm_id": len(no_id) - len(found), "found_by_name_and_minute": len(found)}
+        if sends and isinstance(zenrad, OnCloudflare):
+            try:  # the leads are in: a problem here must not turn that into a failed update
+                report["whatsapp_lists_added"] = zenrad.bulk(sends)
+            except (FeedError, KeyError, TypeError, ValueError) as e:
+                report["whatsapp_lists_added"] = str(e) if isinstance(e, FeedError) else "unexpected answer"
+        return done, report
     return feed(adapter, work)
 
 

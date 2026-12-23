@@ -68,6 +68,7 @@ ZENRAD_MORE = {"lead_type": "Lead Type", "rating": "Rating", "captures": "Captur
                "ad_set": "Facebook Ad Set Name", "ad": "Facebook Ad", "follow_up_at": "Next Follow-up On",
                "visit_planned_at": "Site Visit Schedule Date", "visit_done_at": "Site Visit Done Date",
                "enquired_at": "Captured On", "whatsapp_in_at": "Last Incoming WhatsApp On"}
+BULK = {"Lead id", "Batch Names", "Last Outgoing WhatsApp On"}  # who got which WhatsApp message to many: names and times, never a text
 ZENRAD_CALL = {"lead_id": "Lead id", "direction": "Call Type", "duration": "Duration(in sec)", "outcome": "Feedback"}
 ZENRAD_CALLS = {"calls_sim": {**ZENRAD_CALL, "call_time": "Call Start Time", "agent": "Caller name"},
                 "calls_cdesk": {**ZENRAD_CALL, "call_time": "Action Created At", "agent": "Action Created By name"}}
@@ -514,7 +515,11 @@ def feed_zenrad(key: str, header: list[str], body: list[list[str]], recent: list
             item[name] = moment.isoformat() if moment else ""
         rows.append(item)
     if key == "leads":
-        return zenrad_feed.feed_leads("telecrm_export", rows, clean_name)
+        sends = []
+        if BULK <= set(header):  # every lead of the file: who got a WhatsApp message may have had no other activity since
+            lead, batches, out = (header.index(col) for col in ("Lead id", "Batch Names", "Last Outgoing WhatsApp On"))
+            sends = zenrad_feed.bulk_sends([(row[lead], row[batches], parse_when(row[out])) for row in body], now)
+        return zenrad_feed.feed_leads("telecrm_export", rows, clean_name, sends=sends)
     return zenrad_feed.feed_calls("telecrm_export", rows, now)
 
 
