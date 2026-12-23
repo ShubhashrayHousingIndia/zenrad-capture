@@ -25,7 +25,7 @@ LEAD_ID = re.compile(r"[0-9a-f]{24}")
 BLANK = {"", "-", "--", "\u2014", "_", "__empty__"}  # how TeleCRM shows "nothing", in lists and in exports
 LEAD_FIELDS = ("name", "source", "project", "assignee", "created_at", "status", "lost_reason", "status_changed_at")
 # Only Zenrad on Cloudflare has a place for these. The times among them come last.
-MORE_TIMES = ("follow_up_at", "visit_planned_at", "visit_done_at")
+MORE_TIMES = ("follow_up_at", "visit_planned_at", "visit_done_at", "enquired_at", "whatsapp_in_at")
 MORE_FIELDS = ("lead_type", "rating", "captures", "campaign", "ad_set", "ad", *MORE_TIMES)
 READ_LEADS, PAGE = 150, 1000       # leads per question; rows per answer (the database's own limit)
 SEND_LEADS, SEND_CALLS = 500, 1500  # rows per import

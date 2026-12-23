@@ -66,7 +66,8 @@ ZENRAD_LEAD = {"id": "Lead id", "name": "Name", "source": "Lead Source", "projec
 # Sent as well when the export has the column; a missing one does not stop the rest.
 ZENRAD_MORE = {"lead_type": "Lead Type", "rating": "Rating", "captures": "Capture Frequency", "campaign": "Facebook Campaign",
                "ad_set": "Facebook Ad Set Name", "ad": "Facebook Ad", "follow_up_at": "Next Follow-up On",
-               "visit_planned_at": "Site Visit Schedule Date", "visit_done_at": "Site Visit Done Date"}
+               "visit_planned_at": "Site Visit Schedule Date", "visit_done_at": "Site Visit Done Date",
+               "enquired_at": "Captured On", "whatsapp_in_at": "Last Incoming WhatsApp On"}
 ZENRAD_CALL = {"lead_id": "Lead id", "direction": "Call Type", "duration": "Duration(in sec)", "outcome": "Feedback"}
 ZENRAD_CALLS = {"calls_sim": {**ZENRAD_CALL, "call_time": "Call Start Time", "agent": "Caller name"},
                 "calls_cdesk": {**ZENRAD_CALL, "call_time": "Action Created At", "agent": "Action Created By name"}}

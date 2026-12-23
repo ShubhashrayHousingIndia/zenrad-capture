@@ -335,9 +335,11 @@ class SafetyTests(FeedCase):
 class DetailTests(FeedCase):
     """Lead type, campaign, follow-up and site visits: only for Zenrad on Cloudflare."""
     HAS = {"lead_type": "Hot", "rating": 4, "captures": 2, "campaign": "Camp A", "ad_set": "Set A", "ad": "Ad A",
-           "follow_up_at": "2026-12-23T04:30:00.000Z", "visit_planned_at": None, "visit_done_at": None}
+           "follow_up_at": "2026-12-23T04:30:00.000Z", "visit_planned_at": None, "visit_done_at": None,
+           "enquired_at": "2026-12-20T04:30:00.000Z", "whatsapp_in_at": None}
     SAME = {"lead_type": "Hot", "rating": "4", "captures": "2", "campaign": " Camp  A", "ad_set": "Set A", "ad": "Ad A",
-            "follow_up_at": "2026-12-23T10:00:00+05:30", "visit_planned_at": "", "visit_done_at": ""}
+            "follow_up_at": "2026-12-23T10:00:00+05:30", "visit_planned_at": "", "visit_done_at": "",
+            "enquired_at": "2026-12-20T10:00:00+05:30", "whatsapp_in_at": ""}
 
     def changes(self, row, old):
         return feed.details({**self.SAME, **row}, None if old is None else {**self.HAS, **old}, feed.MORE_FIELDS, NOW)
@@ -346,6 +348,8 @@ class DetailTests(FeedCase):
         self.assertEqual(self.changes({}, {}), {})
         self.assertEqual(self.changes({"lead_type": "Cold", "rating": "5", "visit_done_at": "2026-12-21T12:30:00+05:30"}, {}),
                          {"lead_type": "Cold", "rating": "5", "visit_done_at": "2026-12-21T07:00:00Z"})
+        self.assertEqual(self.changes({"enquired_at": "2026-12-21T10:00:00+05:30", "whatsapp_in_at": "2026-12-21T12:30:00+05:30"}, {}),
+                         {"enquired_at": "2026-12-21T04:30:00Z", "whatsapp_in_at": "2026-12-21T07:00:00Z"})
         self.assertEqual(self.changes({}, None)["campaign"], "Camp A")
 
     def test_blanks_and_nonsense_never_replace_anything(self):
@@ -378,13 +382,14 @@ class HookTests(FeedCase):
                           "Facebook Campaign": "Camp A", "Next Follow-up On": "2026-12-23T10:00:00+05:30", "Site Visit Done Date": ""}}
         with patch.object(capture, "call_receiver", return_value={"ok": True, "ids": {"k1": A}}):
             capture.feed_zenrad("url", "secret", records)
-        header = [*export.ZENRAD_LEAD.values(), "Rating", "Capture Frequency", "Next Follow-up On", "Site Visit Done Date"]
+        header = [*export.ZENRAD_LEAD.values(), "Rating", "Capture Frequency", "Next Follow-up On", "Site Visit Done Date", "Captured On", "Last Incoming WhatsApp On"]
         row = [{"Lead id": A, "Created On": "20/12/2026 10:05:30", "Rating": "3", "Capture Frequency": "_", "Next Follow-up On": "-",
-                "Site Visit Done Date": "21/12/2026 05:40 pm"}.get(col, "") for col in header]
+                "Site Visit Done Date": "21/12/2026 05:40 pm", "Captured On": "21/12/2026 09:00:00", "Last Incoming WhatsApp On": "_"}.get(col, "") for col in header]
         self.assertEqual(export.feed_zenrad("leads", header, [row], [row], NOW)["result"], "updated")
         first, second = site.sent("leads")
         self.assertEqual({k: first[k] for k in ("lead_type", "campaign", "follow_up_at")}, {"lead_type": "Hot", "campaign": "Camp A", "follow_up_at": "2026-12-23T04:30:00Z"})
         self.assertEqual((second["rating"], second["visit_done_at"], "captures" in second), ("3", "2026-12-21T12:10:00Z", False))
+        self.assertEqual((second["enquired_at"], "whatsapp_in_at" in second), ("2026-12-21T03:30:00Z", False))
 
     def test_capture_uses_the_ids_the_sheet_knows(self):
         db = self.db()
