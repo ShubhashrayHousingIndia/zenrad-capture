@@ -288,6 +288,8 @@ def details(row: dict, old: dict | None, more: tuple[str, ...], now: datetime) -
             new, known = stamp(when(new)), stamp(when(known))
         elif k in ("rating", "captures") and not re.fullmatch(r"\d{1,3}", new):
             new = ""
+        if k == "whatsapp_in_at" and new and known and when(new) < when(known) + timedelta(minutes=1):
+            continue  # the last message only moves forward; the list shows it to the minute, the export to the second
         if new and new != str("" if known is None else known):
             out[k] = new
     planned = when((old or {}).get("follow_up_at"))

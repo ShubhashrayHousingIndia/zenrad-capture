@@ -383,7 +383,8 @@ class HookTests(FeedCase):
         self.enterContext(patch.dict(os.environ, {"ZENRAD_URL": "", "ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}))
         self.enterContext(patch.object(feed.Zenrad, "ask", side_effect=site.ask))
         records = {"k1": {"Name": "Asha", "Status": "Fresh", "Created On": "2026-12-20T10:05:00+05:30", "TeleCRM ID": A, "Lead Type": "Hot",
-                          "Facebook Campaign": "Camp A", "Next Follow-up On": "2026-12-23T10:00:00+05:30", "Site Visit Done Date": ""}}
+                          "Facebook Campaign": "Camp A", "Next Follow-up On": "2026-12-23T10:00:00+05:30", "Site Visit Done Date": "",
+                          "Last Incoming WhatsApp On": "2026-12-21T12:31:00+05:30"}}
         with patch.object(capture, "call_receiver", return_value={"ok": True, "ids": {"k1": A}}):
             capture.feed_zenrad("url", "secret", records)
         header = [*export.ZENRAD_LEAD.values(), "Rating", "Capture Frequency", "Next Follow-up On", "Site Visit Done Date", "Captured On", "Last Incoming WhatsApp On"]
@@ -391,9 +392,15 @@ class HookTests(FeedCase):
                 "Site Visit Done Date": "21/12/2026 05:40 pm", "Captured On": "21/12/2026 09:00:00", "Last Incoming WhatsApp On": "_"}.get(col, "") for col in header]
         self.assertEqual(export.feed_zenrad("leads", header, [row], [row], NOW)["result"], "updated")
         first, second = site.sent("leads")
-        self.assertEqual({k: first[k] for k in ("lead_type", "campaign", "follow_up_at")}, {"lead_type": "Hot", "campaign": "Camp A", "follow_up_at": "2026-12-23T04:30:00Z"})
+        self.assertEqual({k: first[k] for k in ("lead_type", "campaign", "follow_up_at", "whatsapp_in_at")},
+                         {"lead_type": "Hot", "campaign": "Camp A", "follow_up_at": "2026-12-23T04:30:00Z", "whatsapp_in_at": "2026-12-21T07:01:00Z"})
         self.assertEqual((second["rating"], second["visit_done_at"], "captures" in second), ("3", "2026-12-21T12:10:00Z", False))
         self.assertEqual((second["enquired_at"], "whatsapp_in_at" in second), ("2026-12-21T03:30:00Z", False))
+
+    def test_the_last_whatsapp_message_only_moves_forward(self):
+        for new, sent in (("12:31:40", None), ("12:31:00", None), ("09:00:00", None), ("12:32:20", "2026-12-21T07:02:20Z"), ("", None)):
+            row = {"whatsapp_in_at": "2026-12-21T%s+05:30" % new if new else ""}
+            self.assertEqual(feed.details(row, {"whatsapp_in_at": "2026-12-21T07:01:20.000Z"}, feed.MORE_FIELDS, NOW).get("whatsapp_in_at"), sent, new)
 
     def test_whatsapp_messages_to_many_go_to_the_site_only(self):
         header = [*export.ZENRAD_LEAD.values(), "Batch Names", "Last Outgoing WhatsApp On"]

@@ -8,6 +8,8 @@ What it does, once per run:
    "Update view" or any save button, so the team's saved view does not change.
 3. Pass A and pass B each show 12 columns (TeleCRM's limit), sorted newest first by Last Activity On, and read pages until
    the rows are older than the last run (with an overlap) or the page limit is reached.
+   In pass A the time of the customer's last WhatsApp message takes the place of Rating, which the list shows only as a
+   picture (approved 23 Dec 2026). It goes to Zenrad alone, not to the Sheet: only when somebody wrote, never what or from where.
    Pass A also finds each new lead's TeleCRM ID: it opens the lead by clicking its name, reads the ID from the page
    address and closes it again (IDs already in the Sheet are not opened again; at most 40 leads per run).
 4. Joins the two passes on a key: SHA-256 of Name + Created On + Lead Source. The lead's name is sent to the Sheet (the
@@ -59,7 +61,9 @@ CAPTURE_COLUMNS = ["Status", "Rating", "Assignee", "Lead Source", "Lead Type", "
                    "First Call", "First Successful Call", "Calls Count", "Connected Call Count", "Total Call Duration",
                    "Facebook Campaign", "Facebook Ad Set Name", "Facebook Ad"]
 DATE_COLUMNS = {"Created On", "Last Activity On", "Next Follow-up On", "Site Visit Schedule Date",
-                "Site Visit Done Date", "First Call", "First Successful Call"}
+                "Site Visit Done Date", "First Call", "First Successful Call", "Last Incoming WhatsApp On"}
+# The time of the last WhatsApp message from the customer: the one column with "WhatsApp" in its name that may be read.
+REPLY_COLUMN, REPLY_INSTEAD_OF = "Last Incoming WhatsApp On", "Rating"
 NEVER_READ = re.compile(r"phone|mobile|e-?mail|recording|whatsapp|address|alternate", re.I)
 
 CHALLENGE_HINTS = ("captcha", "recaptcha", "hcaptcha", "turnstile", "challenges.cloudflare", "arkoselabs", "geetest")
@@ -309,11 +313,18 @@ def back_to_saved_view(page) -> None:
     raise Stop(RELOAD_STOP)
 
 
-def set_columns(page, untick: list[str], tick: list[str], expected: list[str]) -> None:
+def set_columns(page, untick: list[str], tick: list[str], expected: list[str], swap: tuple[str, str] | None = None) -> list[str]:
+    """Tick the columns of a pass and check that they show; returns them. `swap`: one column (shown now) for another, only when
+    the picker offers the other one. Without it the pass goes on as before."""
     if not (click_text(page, r"^\s*columns\b") or _click_columns_text(page)):
         raise Stop("Columns button not found (page changed)")
     pops = page.locator(POPUP).filter(has=page.get_by_text(re.compile(r"available columns|selected columns", re.I)))
     scope = pops.last if pops.count() else page
+    if swap:
+        old, new = swap
+        other = scope.get_by_text(new, exact=True)
+        if other.count() and other.first.is_visible():
+            untick, tick, expected = untick + [old], tick + [new], [new if c == old else c for c in expected]
     for name in untick + tick:
         loc = scope.get_by_text(name, exact=True)
         if not (loc.count() and loc.first.is_visible()):
@@ -327,8 +338,9 @@ def set_columns(page, untick: list[str], tick: list[str], expected: list[str]) -
     if sorted(headers) != sorted(expected):
         raise Stop("the columns did not show as expected (page changed or column limit)")
     for h in headers:
-        if NEVER_READ.search(h):
+        if NEVER_READ.search(h) and not (swap and h == REPLY_COLUMN):
             raise Stop("a column that must never be read is showing")
+    return expected
 
 
 def pager_range(page) -> tuple[int, int, int] | None:
@@ -543,7 +555,7 @@ def collect(rows_a, rows_b, cols_a, cols_b, found_ids: dict[str, str] | None = N
             if key in found_ids:
                 rec["TeleCRM ID"] = found_ids[key]
             for col in cols:
-                if col in CAPTURE_COLUMNS:
+                if col in CAPTURE_COLUMNS or col == REPLY_COLUMN:
                     rec[col] = clean_value(col, cell[col] or "")
     return records
 
@@ -604,7 +616,8 @@ def feed_zenrad(url: str, secret: str, records: dict[str, dict]) -> dict:
              "created_at": rec.get("Created On"), "status": rec.get("Status"), "first_call": rec.get("First Call"),
              "lead_type": rec.get("Lead Type"), "campaign": rec.get("Facebook Campaign"), "ad_set": rec.get("Facebook Ad Set Name"),
              "ad": rec.get("Facebook Ad"), "follow_up_at": rec.get("Next Follow-up On"),
-             "visit_planned_at": rec.get("Site Visit Schedule Date"), "visit_done_at": rec.get("Site Visit Done Date")}
+             "visit_planned_at": rec.get("Site Visit Schedule Date"), "visit_done_at": rec.get("Site Visit Done Date"),
+             "whatsapp_in_at": rec.get(REPLY_COLUMN)}
             for key, rec in records.items()]
     return zenrad_feed.feed_leads("telecrm_capture", rows, clean_name, from_list=True)
 
@@ -654,8 +667,7 @@ def run() -> dict:
             sign_in_once(page, user, password)
             del user, password
             open_leads(page)
-            cols_a = SAVED_COLUMNS + PASS_A_TICK
-            set_columns(page, [], PASS_A_TICK, cols_a)
+            cols_a = set_columns(page, [], PASS_A_TICK, SAVED_COLUMNS + PASS_A_TICK, swap=(REPLY_INSTEAD_OF, REPLY_COLUMN))
             sort_newest_first(page)
             if backfill:
                 size_changed = True
@@ -685,7 +697,7 @@ def run() -> dict:
     records = collect(rows_a, rows_b, cols_a, cols_b, ids.found)
     newest = max((parse_when_iso(r.get("Last Activity On")) for r in records.values() if r.get("Last Activity On")),
                  default=None)
-    rows = [{"lead_key": k, **r} for k, r in records.items()]
+    rows = [{"lead_key": k, **{col: v for col, v in r.items() if col != REPLY_COLUMN}} for k, r in records.items()]
     # If a pass hit the page limit, keep the old watermark so the next run catches up instead of skipping leads.
     # The first run has no old watermark: it starts from what it read (older leads are not backfilled).
     # Leads still waiting for their ID are read again next run: keep the watermark until none are left.
@@ -704,7 +716,7 @@ def run() -> dict:
                    "pass_b": {"rows": len(rows_b), "pages": pages_b, "reached_last_run": done_b},
                    "leads_sent": len(rows), "added": result.get("added"), "updated": result.get("updated"),
                    "call_activity_rows": result.get("call_activity"), "status_log_rows": result.get("status_changes"),
-                   "watermark_moved": moved,
+                   "watermark_moved": moved, "whatsapp_times_read": REPLY_COLUMN in cols_a,
                    "lead_ids": {"already_known": ids.known, "opened": ids.opened, "new_found": len(ids.found),
                                 "waiting": ids.pending, "stopped_opening": ids.broken,
                                 "older_without_id_left_alone": ids.skipped_old,
