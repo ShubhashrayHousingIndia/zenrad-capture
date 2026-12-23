@@ -1,6 +1,7 @@
 name: TeleCRM capture
 
-# Every 30 minutes, around the clock (approved 20 Dec 2026). GitHub can start scheduled runs a few minutes late; runs
+# Every 30 minutes, around the clock (approved 20 Dec 2026), and once more in between (telecrm-capture-between.yml,
+# approved 23 Dec 2026). GitHub can start scheduled runs a few minutes late; runs
 # never overlap. A run reads only leads with activity since the previous run.
 # If a run stops for a reason a person must look at (failed login, CAPTCHA, OTP, access denied, rate limit, a changed
 # page, a refused secret), it switches this workflow off, so the login is never retried. Turn it back on in

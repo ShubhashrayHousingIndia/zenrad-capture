@@ -1,7 +1,7 @@
 name: Meta ad costs
 
 # What the owner's Meta ads cost, into their own Zenrad (approved 23 Dec 2026). It follows every TeleCRM capture, so about
-# every 30 minutes, and does not touch it: a problem here stops nothing there. Without the secret META_TOKEN it does nothing.
+# every 15 to 30 minutes, and does not touch it: a problem here stops nothing there. Without the secret META_TOKEN it does nothing.
 on:
   workflow_run:
     workflows: ["TeleCRM capture"]

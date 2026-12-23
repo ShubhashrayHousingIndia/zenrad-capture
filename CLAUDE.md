@@ -1,6 +1,6 @@
 # Working in this repository
 
-A small public tool: `tools/telecrm_capture.py` copies changed TeleCRM leads into a Google Sheet every 30 minutes
+A small public tool: `tools/telecrm_capture.py` copies changed TeleCRM leads into a Google Sheet about every 15 minutes
 through GitHub Actions. Read `README.md` first. This repository is public: never add business details, IDs of other
 systems, personal data or secrets to any file, commit message or log.
 

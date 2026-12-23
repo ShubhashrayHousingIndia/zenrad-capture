@@ -1,0 +1,44 @@
+name: TeleCRM capture, in between
+
+# TeleCRM is read about every 15 minutes (the owner's yes, 23 Dec 2026). The owner's own timer (tools/run_timer.gs) starts a
+# capture every 30 minutes; this starts one more, 15 minutes after that one began. It only starts the normal capture and
+# holds no key of TeleCRM, the Sheet or Zenrad.
+# It starts nothing after a run that failed or stopped, nothing while the capture is switched off, and nothing when another
+# run has begun in the meantime. A run started here is not followed by another one.
+# Undo: Actions > TeleCRM capture, in between > Disable workflow. The 30-minute timer goes on alone.
+on:
+  workflow_run:
+    workflows: ["TeleCRM capture"]
+    types: [completed]
+
+permissions:
+  actions: write   # only to start the capture
+
+concurrency:
+  group: telecrm-capture-between
+  cancel-in-progress: true
+
+jobs:
+  again:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.actor.login != 'github-actions[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Start one more capture, 15 minutes after the last one began
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          LAST: ${{ github.event.workflow_run.id }}
+          BEGAN: ${{ github.event.workflow_run.run_started_at }}
+        run: |
+          set -euo pipefail
+          capture="repos/$REPO/actions/workflows/telecrm-capture.yml"
+          left=$(( $(date -d "$BEGAN" +%s) + 900 - $(date +%s) ))
+          if [ "$left" -gt 900 ]; then left=900; fi
+          if [ "$left" -gt 0 ]; then sleep "$left"; fi
+          state=$(gh api "$capture" --jq .state)
+          if [ "$state" != "active" ]; then echo "Skipped: the capture is switched off. A person must look at TeleCRM first."; exit 0; fi
+          newest=$(gh api "$capture/runs?per_page=1" --jq '.workflow_runs[0].id')
+          if [ "$newest" != "$LAST" ]; then echo "Skipped: another run has begun in the meantime."; exit 0; fi
+          gh api -X POST "$capture/dispatches" -f ref=main
+          echo "One more capture started."

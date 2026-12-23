@@ -1,6 +1,6 @@
 # zenrad-capture
 
-Copies TeleCRM leads that changed recently into a Google Sheet, every 30 minutes, using GitHub Actions.
+Copies TeleCRM leads that changed recently into a Google Sheet, about every 15 minutes, using GitHub Actions.
 
 ## What a run does
 
@@ -27,7 +27,7 @@ after 02:00 India time re-reads the past 24 hours as a safety net (set by `tools
 Actions > TeleCRM backfill > Run workflow, with a start date (default 2026-11-17). It reads every lead with activity on
 or after that date, newest first, at 100 rows per page, in both passes, and adds or updates them in `Zenrad_Leads`.
 It switches TeleCRM's rows-per-page to 100 at the start and back to 20 at the end (the owner said yes on 21 Dec 2026);
-the report says `page_size_back_to_20`. It shares the capture's queue, so the 30-minute runs wait while it runs (up to
+the report says `page_size_back_to_20`. It shares the capture's queue, so the regular runs wait while it runs (up to
 2.5 hours). Leads new to the Sheet add no call-activity rows; changes to leads already there are logged. It needs
 receiver v7 or later.
 
@@ -44,7 +44,7 @@ once when the workflow is started by hand; Zenrad shows what is wrong. Logs show
 When the secrets `ZENRAD_URL` and `ZENRAD_KEY` exist, `tools/zenrad_feed.py` also updates the owner's Zenrad database,
 through Zenrad's own import functions:
 
-- Every 30 minutes: the leads that run just read. New leads, and changes of status, lost reason, assignee, project or
+- After every run: the leads that run just read. New leads, and changes of status, lost reason, assignee, project or
   name. A first call that TeleCRM shows is marked at once.
 - Every night: the calls from the two call exports. Every Sunday: the leads export, with the exact times, and changes the
   lead list did not show (a reassigned lead without other activity, for example).
@@ -102,7 +102,7 @@ Offline tests (Python 3.12, Playwright as in the export workflow, Chromium or Go
 `python -m unittest discover -s tests -v`. These use sample CSV data and do not contact TeleCRM, storage or Sheets.
 
 An export problem (the panel, the file or the export Sheet) switches off the export job only. A sign-in, CAPTCHA, OTP,
-access-denied or rate-limit stop during an export switches off the 30-minute capture as well.
+access-denied or rate-limit stop during an export switches off the regular capture as well.
 
 ## Safety
 
@@ -127,6 +127,8 @@ access-denied or rate-limit stop during an export switches off the 30-minute cap
    with only this repository and only "Actions: Read and write", then run `installTimer` once. Every 30 minutes it
    starts a run, unless one is already running or the workflow has switched itself off. It never switches it back on.
    `removeTimer` undoes it.
+   Between two of these runs `.github/workflows/telecrm-capture-between.yml` starts one more, so TeleCRM is read about
+   every 15 minutes (the owner's yes, 23 Dec 2026). It starts nothing after a failed run or a stop.
 
 ## When the schedule switches itself off
 
