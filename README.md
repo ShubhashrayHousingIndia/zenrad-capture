@@ -46,16 +46,16 @@ through Zenrad's own import functions:
 
 - After every run: the leads that run just read. New leads, and changes of status, lost reason, assignee, project or
   name. A first call that TeleCRM shows is marked at once.
-- Every night: the calls from the two call exports. Every Sunday: the leads export, with the exact times, and changes the
+- Every night: the calls from the two call exports, then the leads export, with the exact times, and changes the
   lead list did not show (a reassigned lead without other activity, for example). The Cloudflare one also gets who was in the list of
   which WhatsApp message to many (from "Batch Names"): the message's name and time and the lead IDs, never a text or a number.
 
 An older lead whose TeleCRM ID the Sheet does not know yet is updated only when exactly one lead in Zenrad has the same
-creation minute, name and source; the others wait for the Sunday export.
+creation minute, name and source; the others wait for the export of the next night.
 
 It asks Zenrad what it has and sends only what is new or different. It never deletes, an empty value never replaces one
 Zenrad has, notes are never sent, and names go without phone numbers and emails. The Cloudflare one also gets the lead type, campaign,
-next follow-up and site visit dates (every run), and the rating and how often a lead came in (with the Sunday export: the list does not
+next follow-up and site visit dates (every run), and the rating and how often a lead came in (with the nightly export: the list does not
 show them). A follow-up date is kept after it has passed; only one that was still to come and is gone in TeleCRM is taken away. It refuses a database that is not Zenrad.
 A problem there stops nothing else: the report says "not updated" and why, and Zenrad shows that its data is getting old.
 To stop the feed, delete its secrets.
@@ -75,7 +75,7 @@ Actions > Export Leads / Activity Report) and downloads each file, every column 
    one is refused.
 2. Only after that, the rows of the last 90 days (leads: active or created in that time) replace the export's tab in a
    separate Google Sheet, "Zenrad TeleCRM exports".
-3. With the leads export, every Sunday: the lead IDs in `Zenrad_Leads` are compared with the export. The run report says
+3. With the leads export, every night: the lead IDs in `Zenrad_Leads` are compared with the export. The run report says
    how many agree and differ. Nothing is corrected by the job.
 
 A spreadsheet has a cell limit and TeleCRM's history only grows, so the history lives in the files, and the Sheet stays
@@ -86,8 +86,8 @@ export goes to the Sheet. After a real clean-up in TeleCRM, delete the Script Pr
 to accept a much smaller file.
 
 A tab is replaced only when all its rows have arrived. The file is deleted from the runner at once; the log shows counts
-only, and each export run deletes the logs of earlier export runs. When enabled, activity exports run every night, all
-exports every Sunday night.
+only, and each export run deletes the logs of earlier export runs. When enabled, all exports run
+every night, the calls first.
 
 Only the export job can retrieve a ready CSV from `https://telecrm-reports.s3.ap-south-1.amazonaws.com`.
 It uses the download link from TeleCRM, including links opened in a new tab, without sending browser cookies or login

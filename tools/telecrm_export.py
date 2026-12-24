@@ -74,7 +74,8 @@ ZENRAD_CALLS = {"calls_sim": {**ZENRAD_CALL, "call_time": "Call Start Time", "ag
                 "calls_cdesk": {**ZENRAD_CALL, "call_time": "Action Created At", "agent": "Action Created By name"}}
 NOT_SET_UP = (": unknown action", ": archive not set up: run setupArchive")  # receiver older than v10, or no Drive yet
 NOTICE_WORD = {"Export Leads": "Leads", "Activity Report": "Report"}  # "Your Leads download (...) is ready for download"
-GROUPS = {"all": list(EXPORTS), "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
+# Calls before leads: the reports of the morning need yesterday's calls, and a problem with the big leads file must not cost them.
+GROUPS = {"all": ["calls_sim", "calls_cdesk", "notes", "leads"], "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
 CHUNK_ROWS = 2000          # rows per call to the Sheet receiver
 MAX_ROWS = 5_000_000       # refuse anything larger than this per file
 DOWNLOAD_WAIT_MS = 180_000  # once "Download File" is clicked
@@ -479,7 +480,7 @@ def lead_keys(header: list[str], rows: list[list[str]]) -> dict[str, str]:
 
 
 def check_lead_ids(url: str, secret: str, header: list[str], rows: list[list[str]]) -> dict:
-    """The weekly check the owner chose (21 Dec 2026): do the IDs in Zenrad_Leads agree with TeleCRM's own export? It only
+    """The check the owner chose (21 Dec 2026; every night since 24 Dec): do the IDs in Zenrad_Leads agree with TeleCRM's own export? It only
     reads and counts. A disagreement is for a person to look at; nothing is corrected here, and a check that cannot run
     never stops the export."""
     try:
@@ -497,7 +498,7 @@ def check_lead_ids(url: str, secret: str, header: list[str], rows: list[list[str
 
 
 def feed_zenrad(key: str, header: list[str], body: list[list[str]], recent: list[list[str]], now: datetime) -> dict | None:
-    """Send calls (every night) and leads (on Sundays) to Zenrad when that is set up. Never stops the export."""
+    """Send calls and leads (every night) to Zenrad when that is set up. Never stops the export."""
     fields = ZENRAD_LEAD if key == "leads" else ZENRAD_CALLS.get(key)
     if not fields or not zenrad_feed.places():
         return None

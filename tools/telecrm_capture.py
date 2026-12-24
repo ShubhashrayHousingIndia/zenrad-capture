@@ -463,7 +463,7 @@ class LeadIds:
 
     Since 21 Dec 2026 only brand-new leads are opened (created on or after `new_since`, a few hours back): opening a
     lead moves its Last Activity in TeleCRM, and the owner accepted that only for leads that were just created. Older
-    leads without an ID are left alone; the weekly TeleCRM export to Zenrad fills and checks them."""
+    leads without an ID are left alone; the nightly TeleCRM export to Zenrad fills and checks them."""
 
     def __init__(self, ask, max_opens: int, new_since: datetime | None = None):
         self.ask, self.max_opens, self.new_since = ask, max_opens, new_since

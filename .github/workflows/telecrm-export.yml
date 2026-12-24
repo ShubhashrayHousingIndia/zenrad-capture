@@ -1,13 +1,12 @@
 name: TeleCRM export
 
 # Copies TeleCRM's saved exports (leads, SIM calls, CallerDesk calls, user notes) whole into the owner's separate
-# Google Sheet "Zenrad TeleCRM exports" (approved 21 Dec 2026). Activity exports every night, all exports every Sunday
-# night, or by hand. Nothing from the files goes into this repository or the log: the log shows counts only, and each
+# Google Sheet "Zenrad TeleCRM exports" (approved 21 Dec 2026). All of them every night, the calls first (the
+# owner's yes of 24 Dec 2026; leads only on Sundays before that), or by hand. Nothing from the files goes into this repository or the log: the log shows counts only, and each
 # run deletes the logs of earlier export runs. Shares the capture's queue, so the two never run at the same time.
 on:
   schedule:
-    - cron: "17 20 * * *"   # 01:47 India time every night: activity exports (calls and notes)
-    - cron: "17 18 * * 0"   # 23:47 India time every Sunday: all exports, leads included
+    - cron: "17 20 * * *"   # 01:47 India time every night: all exports
   workflow_dispatch:
     inputs:
       which:
@@ -64,7 +63,7 @@ jobs:
           ZENRAD_KEY: ${{ secrets.ZENRAD_KEY }}
           ZENRAD_SITE: ${{ secrets.ZENRAD_SITE }}
           ZENRAD_SITE_KEY: ${{ secrets.ZENRAD_SITE_KEY }}
-          EXPORT_WHICH: ${{ github.event.inputs.which || (github.event.schedule == '17 18 * * 0' && 'all') || 'activity' }}
+          EXPORT_WHICH: ${{ github.event.inputs.which || 'all' }}
         run: python tools/telecrm_export.py
       - name: Switch the export off after a stop that needs a person
         if: always() && steps.capture.outputs.pause == 'true'
