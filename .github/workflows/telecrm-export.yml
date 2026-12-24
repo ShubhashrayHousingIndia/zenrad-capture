@@ -2,7 +2,8 @@ name: TeleCRM export
 
 # Copies TeleCRM's saved exports (leads, SIM calls, CallerDesk calls, user notes) whole into the owner's separate
 # Google Sheet "Zenrad TeleCRM exports" (approved 21 Dec 2026). All of them every night, the calls first (the
-# owner's yes of 24 Dec 2026; leads only on Sundays before that), or by hand. Nothing from the files goes into this repository or the log: the log shows counts only, and each
+# owner's yes of 24 Dec 2026; leads only on Sundays before that), or by hand. Three more hold the past of the leads and go to
+# Zenrad alone (24 Dec 2026). Nothing from the files goes into this repository or the log: the log shows counts only, and each
 # run deletes the logs of earlier export runs. Shares the capture's queue, so the two never run at the same time.
 on:
   schedule:
@@ -10,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       which:
-        description: "all, leads or activity"
+        description: "all, leads, activity or history"
         default: "all"
 
 permissions:

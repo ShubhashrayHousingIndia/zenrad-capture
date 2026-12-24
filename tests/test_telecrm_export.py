@@ -11,7 +11,7 @@ from contextlib import redirect_stdout
 from datetime import datetime
 from http.client import HTTPResponse
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from tools import telecrm_export as export
 from telecrm_capture import ALLOWED_HOSTS, ORIGIN, Stop, lead_key
@@ -127,6 +127,69 @@ class StopScopeTests(unittest.TestCase):
         self.assertEqual((code, flags, report["result"]), (1, [], "incomplete"))
         code, _, report = self.outcome(return_value={"exports": {"leads": {"result": "copied", "rows": 1}}})
         self.assertEqual((code, report["result"]), (0, "done"))
+        code, _, report = self.outcome(return_value={"exports": {"leads": {"result": "copied"}, "past_owner": {"result": "sent"}}})
+        self.assertEqual((code, report["result"]), (0, "done"))
+        code, flags, report = self.outcome(return_value={"exports": {"past_owner": {"result": "not sent"}}})
+        self.assertEqual((code, flags, report["result"]), (1, [], "incomplete"))
+
+
+class PastTests(unittest.TestCase):
+    """The past of the leads comes last. Whatever goes wrong with it, the other exports and the schedule stay as they are."""
+
+    ENV = {"TELECRM_USER": "u", "TELECRM_PASS": "p", "SHEET_WEBHOOK_URL": "w", "SHEET_SECRET": "s"}
+
+    def go(self, which, past=None, download=None):
+        def fetch(page, tmpdir, word):
+            step = next(steps)
+            if isinstance(step, Exception):
+                raise step
+            path = Path(tmpdir) / "export.csv"
+            path.write_text("x")
+            self.paths.append(path)
+            return str(path)
+        self.paths, steps = [], iter(download or [None] * len(which))
+        done = {"result": "sent"} if past is None else past
+        with patch.dict("os.environ", self.ENV), patch.dict("sys.modules", {"playwright": Mock(), "playwright.sync_api": MagicMock()}), \
+                patch.dict(export.REPORT, {"exports": {}}, clear=True), patch.multiple(
+                    export, check_robots=Mock(), sign_in_once=Mock(), open_leads=Mock(), reload_leads=Mock(), click_actions_item=Mock(), open_setup=Mock(),
+                    choose_all_history=Mock(), pause=Mock(), download=fetch, deliver=Mock(return_value={"result": "copied"}),
+                    deliver_history=Mock(side_effect=done if isinstance(done, Exception) else None, return_value=done)):
+            try:
+                return {key: one["result"] for key, one in export.run(which)["exports"].items()}
+            finally:
+                self.assertFalse([p for p in self.paths if p.exists()])  # no file outlives its step
+
+    def test_the_order_of_the_night(self):
+        self.assertEqual(export.GROUPS["all"], ["calls_sim", "calls_cdesk", "notes", "leads", "past_status", "past_owner", "past_whatsapp"])
+        self.assertEqual(self.go(["leads", *export.GROUPS["history"]]), {"leads": "copied", "past_status": "sent", "past_owner": "sent", "past_whatsapp": "sent"})
+
+    def test_a_problem_with_its_page_or_file_stops_nothing_else(self):
+        for reason in ("too many download notices", "the export date range was not found (page changed)", "the reports server refused the download (HTTP 403)"):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.go(["leads", "past_status", "past_owner"], download=[None, Stop(reason)]), {"leads": "copied", "past_status": "skipped: " + reason})
+        self.assertEqual(self.go(["leads", "past_status"], past=Stop("the export covers only recent days; the tab was not touched"))["leads"], "copied")
+
+    def test_account_problems_stop_everything_as_before(self):
+        for reason in ("login page appeared", "access denied or rate limit", "CAPTCHA or human check appeared; a person must deal with it in the browser"):
+            with self.subTest(reason=reason), self.assertRaisesRegex(Stop, reason.split(";")[0]):
+                self.go(["leads", "past_status"], download=[None, Stop(reason)])
+        with self.assertRaisesRegex(Stop, "too many download notices"):  # the other exports stop as they always did
+            self.go(["calls_sim", "past_status"], download=[Stop("too many download notices")])
+
+    def test_rows_go_to_zenrad_with_their_own_names(self):
+        header = WrongFileTests.HEADERS["past_owner"]
+        body = [["One", "Two", "Three", "01/05/2026 10:00:05", "A" * 24], ["-", "Two", "Three", "22/12/2026 09:00:00", "b" * 24]]
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "export.csv"
+        path.write_text("\n".join(",".join(r) for r in [header, *body]))
+        now = datetime(2026, 12, 22, 12, 0, tzinfo=export.IST)
+        with patch.object(export.zenrad_feed, "feed_history", return_value={"result": "updated", "sent": 2}) as fed:
+            self.assertEqual(export.deliver_history("past_owner", path, now), {"result": "sent", "rows_in_file": 2, "file_from_day": "2026-05-01", "zenrad": {"result": "updated", "sent": 2}})
+        kind, rows, _ = fed.call_args.args
+        self.assertEqual((kind, rows[0]), ("owner", {"lead": "A" * 24, "at": datetime(2026, 5, 1, 10, 0, 5, tzinfo=export.IST), "who": "Three", "old_owner": "One", "new_owner": "Two"}))
+        with patch.object(export.zenrad_feed, "feed_history", return_value={"result": "not updated", "reason": "x"}):
+            self.assertEqual(export.deliver_history("past_owner", path, now)["result"], "not sent")
+        with self.assertRaisesRegex(Stop, "does not have the columns"):
+            export.deliver_history("past_status", path, now)
 
 
 class WrongFileTests(unittest.TestCase):
@@ -137,6 +200,9 @@ class WrongFileTests(unittest.TestCase):
         "calls_sim": ["Call Start Time", "Call Type", "Duration(in sec)", "Feedback", "Caller name", "Lead id"],
         "calls_cdesk": ["Caller", "Call Type", "Duration(in sec)", "Feedback", "Action Created At", "Lead id"],
         "notes": ["User Note", "Action Created By name", "Action Created At", "Lead id"],
+        "past_status": ["From status", "To status", "From Lost reason", "To Lost reason", "Action Created By name", "Action Created At", "Lead id"],
+        "past_owner": ["Assigned From name", "Assigned To name", "Action Created By name", "Action Created At", "Lead id"],
+        "past_whatsapp": ["WhatsApp Message Type", "Campaign Name", "Action Created By name", "Action Created At", "Template Name", "Message Status", "Lead id"],
     }
 
     def test_each_header_fits_only_its_own_export(self):
@@ -268,8 +334,8 @@ class FixedSizeTests(unittest.TestCase):
         total = sum(export.TAB_CELLS.values())
         self.assertLessEqual(total, 4_000_000)
         self.assertLess(total + max(export.TAB_CELLS.values()), 7_000_000)  # both copies of the largest tab at once
-        self.assertEqual(set(export.TAB_CELLS), set(export.EXPORTS))
-        self.assertEqual(set(export.RECENT_BY), set(export.EXPORTS))
+        tabs = {key for key, (_, _, tab) in export.EXPORTS.items() if tab}
+        self.assertEqual((set(export.TAB_CELLS), set(export.RECENT_BY)), (tabs, tabs))
 
     def test_unreadable_dates_drop_nothing(self):
         header, good = ["Lead id", "Call Start Time"], ["a", "21/12/2026 10:00:00"]

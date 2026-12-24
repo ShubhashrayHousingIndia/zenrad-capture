@@ -89,6 +89,11 @@ A tab is replaced only when all its rows have arrived. The file is deleted from 
 only, and each export run deletes the logs of earlier export runs. When enabled, all exports run
 every night, the calls first.
 
+Three more exports hold the past of the leads: status changes, handovers and WhatsApp messages with their delivery word, without
+numbers, addresses or texts. They come last each night and go to Zenrad's own server alone: no Sheet, no Drive. The first time
+everything is sent, then the last days. A problem with them is reported and stops nothing else, except a sign-in, CAPTCHA, access
+or rate-limit stop.
+
 Only the export job can retrieve a ready CSV from `https://telecrm-reports.s3.ap-south-1.amazonaws.com`.
 It uses the download link from TeleCRM, including links opened in a new tab, without sending browser cookies or login
 headers to storage. It does not follow redirects from storage, log signed links or accept incomplete reports. The

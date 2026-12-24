@@ -465,5 +465,75 @@ class HookTests(FeedCase):
         self.assertEqual(export.feed_zenrad("calls_sim", ["Lead id"], [], [], NOW)["result"], "not updated")
 
 
+class PastSite(FakeSite):
+    def __init__(self, newest=None, fail=None):
+        super().__init__(fail=fail)
+        self.newest = newest or {}
+
+    def ask(self, path, body=None):
+        if path in ("history-state", "history"):
+            self.asked.append((path, body))
+            if self.fail and self.fail[0] == path:
+                raise feed.FeedError(self.fail[1])
+            return self.newest if path == "history-state" else {"changed": len(body["rows"])}
+        return super().ask(path, body)
+
+
+class PastTests(unittest.TestCase):
+    """What happened to the leads goes to Zenrad's own server alone: everything once, then the last days."""
+
+    def go(self, kind, rows, site, env=None):
+        with patch.dict(os.environ, env or {"ZENRAD_URL": URL, "ZENRAD_KEY": KEY, "ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}, clear=True), \
+                patch.object(feed.Zenrad, "ask", autospec=True, side_effect=lambda z, path, body=None: site.ask(path, body)) as asked:
+            report = feed.feed_history(kind, rows, NOW)
+        self.assertTrue(all(isinstance(call.args[0], feed.OnCloudflare) for call in asked.call_args_list))  # never the old database
+        return report, [row for path, body in site.asked if path == "history" for row in body["rows"]]
+
+    @staticmethod
+    def owner(day, lead=A, **more):
+        return {"lead": lead, "at": datetime(2026, 12, day, 1, 0, tzinfo=capture.IST), "old_owner": "One", "new_owner": "Two", "who": "-", **more}
+
+    def test_everything_the_first_time_then_the_last_days(self):
+        rows = [self.owner(1), self.owner(17), self.owner(18), self.owner(21), self.owner(21)]
+        report, sent = self.go("owner", rows, PastSite())
+        self.assertEqual((report, len(sent)), ({"result": "updated", "usable": 4, "sent": 4, "new_or_changed": 4}, 4))
+        self.assertEqual(sent[0], {"lead": A, "at": "2026-11-30T19:30:00Z", "old_owner": "One", "new_owner": "Two", "who": ""})
+        report, sent = self.go("owner", rows, PastSite({"owner": "2026-12-20T19:30:00.000Z"}))
+        self.assertEqual([row["at"] for row in sent], ["2026-12-16T19:30:00Z", "2026-12-17T19:30:00Z", "2026-12-20T19:30:00Z"])
+
+    def test_rows_that_say_nothing_are_left_out(self):
+        rows = [self.owner(1, lead="not an id"), self.owner(1, lead=""), {**self.owner(1), "at": None}, self.owner(23), self.owner(2, lead=B.upper())]
+        self.assertEqual([(row["lead"], row["at"]) for row in self.go("owner", rows, PastSite())[1]], [(B, "2026-12-01T19:30:00Z")])
+
+    def test_no_number_and_no_address(self):
+        rows = [self.owner(1, old_owner="One 9812345678", new_owner="one@example.com", who="x" * 300)]
+        row = self.go("owner", rows, PastSite())[1][0]
+        self.assertEqual((row["old_owner"], row["new_owner"], len(row["who"])), ("", "", 200))
+
+    def test_a_message_listed_twice_counts_once_with_the_later_word(self):
+        batch = "@big_day-bulk-messaging-at-10-12-2026-08-01-30-221"
+        def message(status, incoming="Outgoing WhatsApp", template="big_day", day=10):
+            return {"lead": A, "at": datetime(2026, 12, day, 8, 1, 30, tzinfo=capture.IST), "who": "", "incoming": incoming, "template": template, "campaign": batch, "status": status}
+        rows = [message("Delivered"), message("Read"), message("Sent"), message("-", "Incoming WhatsApp", "-"), message("Failed", template="other")]
+        sent = self.go("whatsapp", rows, PastSite())[1]
+        self.assertEqual([(row["incoming"], row["template"], row["campaign"], row["status"]) for row in sent],
+                         [(False, "big_day", batch, "Read"), (True, "", batch, ""), (False, "other", batch, "Failed")])
+        old = [message("Read", day=8), message("Read", day=9)]  # read again for 12 days, because a message can be read late
+        self.assertEqual(len(self.go("whatsapp", old, PastSite({"whatsapp": "2026-12-20T20:00:00Z"}))[1]), 1)
+
+    def test_a_long_list_goes_in_parts(self):
+        site = PastSite()
+        with patch.object(feed, "SEND_HISTORY", 2):
+            report, sent = self.go("owner", [self.owner(day) for day in range(1, 6)], site)
+        self.assertEqual((report["new_or_changed"], len(sent), sum(path == "history" for path, _ in site.asked)), (5, 5, 3))
+
+    def test_a_problem_is_told_and_never_raised(self):
+        report, _ = self.go("owner", [self.owner(1)], PastSite(fail=("history", "Zenrad answered HTTP 500")))
+        self.assertEqual(report, {"result": "not updated", "reason": "Zenrad answered HTTP 500"})
+        self.assertEqual(self.go("owner", [{"lead": A}], PastSite({"owner": 5}))[0]["result"], "updated")  # nothing usable, nothing sent
+        self.assertEqual(self.go("whatsapp", [self.owner(1)], PastSite())[0], {"result": "not updated", "reason": "unexpected problem (KeyError)"})
+        self.assertEqual(self.go("owner", [self.owner(1)], PastSite(), {"ZENRAD_URL": URL, "ZENRAD_KEY": KEY})[0], {"result": "not set up"})
+
+
 if __name__ == "__main__":
     unittest.main()

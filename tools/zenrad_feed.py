@@ -35,6 +35,10 @@ TIMEOUT_S = 60
 # TeleCRM's name for a WhatsApp message to many: "@<its name>-bulk-messaging-at-<day>-<month>-<year>[-<hour>-<minute>-<second>-<number>]<more>"
 BULK_RX = re.compile(r"@?(.*?)[-_ ]*bulk-messaging(?:-at)?-(\d\d)-(\d\d)-(\d{4})(?:-(\d\d)-(\d\d)-(\d\d)-\d+)?(.*)", re.I | re.S)
 INDIA = timezone(timedelta(hours=5, minutes=30))
+# The past of the leads: how many days before the newest row in Zenrad are sent again. A message can be read days after it went out.
+HISTORY_DAYS, SEND_HISTORY = {"status": 4, "owner": 4, "whatsapp": 12}, 4000
+DELIVERY = ("", "Sent", "Delivery Failed", "Failed", "Delivered", "Read")  # of two rows about one message the later word counts
+PRIVATE = re.compile(r"[^\s@]+@[^\s@]+\.[a-z]{2,}|\d{8,}", re.I)
 BULK_DAYS, SEND_IDS = 100, 15000   # how old a message may be to be sent again; leads per question
 
 
@@ -230,6 +234,10 @@ class OnCloudflare(Zenrad):
                 parts[-1].append({**one, "ids": ids[:room]})
                 ids, room = ids[room:], room - len(ids[:room])
         return sum(int(self.ask("whatsapp", {"sends": part})["changed"]) for part in parts if part)
+
+    def history(self, kind: str, rows: list[dict]) -> int:
+        return sum(int(self.ask("history", {"kind": kind, "rows": rows[i:i + SEND_HISTORY]})["changed"])
+                   for i in range(0, len(rows), SEND_HISTORY))
 
     def record(self, adapter: str, ok: bool, done: dict, error: str | None = None) -> None:
         self.ask("sync", {"adapter": adapter, "ok": ok, "leads": done["leads"], "calls": done["calls"], "error": error})
@@ -489,3 +497,45 @@ def feed_calls(adapter: str, rows: list[dict], now: datetime) -> dict:
         calls, counts = call_changes(recent, zenrad.calls(since))
         return zenrad.send([], calls), {"compared": len(recent), **counts}
     return feed(adapter, work)
+
+
+def history_rows(kind: str, rows: list[dict], now: datetime) -> list[dict]:
+    """The rows as Zenrad takes them. Without a lead, or without a time that can be, a row says nothing. An email address or a
+    long number in a name or a title is left out. TeleCRM lists some messages twice: they count once, with the later word."""
+    out: dict = {}
+    for row in rows:
+        lead, at = str(row.get("lead") or "").strip().lower(), row.get("at")
+        if not LEAD_ID.fullmatch(lead) or not at or at > now:
+            continue
+        words = {key: "" if PRIVATE.search(blank(value)) else blank(value)[:200] for key, value in row.items() if key not in ("lead", "at", "incoming")}
+        one = {"lead": lead, "at": stamp(at), **words}
+        if kind == "whatsapp":
+            one["incoming"] = str(row["incoming"]).strip().lower().startswith("incoming")
+            key = (lead, one["at"], one["incoming"], one["template"], one["campaign"])
+            if key in out and rank(out[key]["status"]) >= rank(one["status"]):
+                continue
+        else:
+            key = tuple(one.values())
+        out[key] = one
+    return list(out.values())
+
+
+def rank(status: str) -> int:
+    return DELIVERY.index(status) if status in DELIVERY else 0
+
+
+def feed_history(kind: str, rows: list[dict], now: datetime) -> dict:
+    """Send what happened to the leads to Zenrad's own server: everything the first time, then the last days. Never raises."""
+    place = next((p for p in places() if p[1] is OnCloudflare), None)
+    if not place:
+        return {"result": "not set up"}
+    try:
+        zenrad = place[1](place[2], place[3])
+        zenrad.check()
+        newest = when(zenrad.ask("history-state", {}).get(kind))
+        clean = history_rows(kind, rows, now)
+        since = stamp(newest - timedelta(days=HISTORY_DAYS[kind])) if newest else ""
+        recent = [row for row in clean if row["at"] >= since]
+        return {"result": "updated", "usable": len(clean), "sent": len(recent), "new_or_changed": zenrad.history(kind, recent)}
+    except Exception as e:
+        return {"result": "not updated", "reason": str(e) if isinstance(e, FeedError) else "unexpected problem (%s)" % type(e).__name__}

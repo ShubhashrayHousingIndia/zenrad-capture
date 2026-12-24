@@ -36,25 +36,38 @@ EXPORTS = {
     "calls_sim": ("Activity Report", "Zenrad calls SIM", "Calls SIM export"),
     "calls_cdesk": ("Activity Report", "Zenrad calls CDesk", "Calls CallerDesk export"),
     "notes": ("Activity Report", "Zenrad user notes", "User notes export"),
+    # The past of the leads goes to Zenrad's own server alone: no tab, no file in Drive (the owner, 24 Dec 2026).
+    "past_status": ("Activity Report", "Zenrad status change", None),
+    "past_owner": ("Activity Report", "Zenrad reassignments", None),
+    "past_whatsapp": ("Activity Report", "Zenrad whatsapp", None),
 }
+# export -> (its name in Zenrad, Zenrad's field -> the export's column)
+HISTORY = {
+    "past_status": ("status", {"old_status": "From status", "new_status": "To status", "old_reason": "From Lost reason", "new_reason": "To Lost reason"}),
+    "past_owner": ("owner", {"old_owner": "Assigned From name", "new_owner": "Assigned To name"}),
+    "past_whatsapp": ("whatsapp", {"incoming": "WhatsApp Message Type", "template": "Template Name", "campaign": "Campaign Name", "status": "Message Status"}),
+}
+HISTORY_ALL = {"lead": "Lead id", "at": "Action Created At", "who": "Action Created By name"}
 # TeleCRM names every activity file just "Report download-<date time>", so check the columns before a file may replace a tab.
 MUST_HAVE = {
     "leads": {"Lead id", "Name", "Created On", "Last Activity On", "Status"},
     "calls_sim": {"Lead id", "Call Start Time", "Caller name"},
     "calls_cdesk": {"Lead id", "Caller", "Call Type", "Action Created At"},
     "notes": {"Lead id", "User Note"},
+    **{key: {*HISTORY_ALL.values(), *columns.values()} for key, (_, columns) in HISTORY.items()},
 }
 # The activity panel opens on "Last 7 Days" and offers All, Today, Yesterday, Last 7 Days and Custom (seen 22 Dec 2026).
 # Each copy replaces its tab, so it must hold the whole history: choose "All", then check how far back the file goes.
 ALL_TIME = "All"
 RANGE_LABEL = re.compile(r"^\s*(All|Today|Yesterday|Last 7 Days|Custom)\s*$")
-HISTORY_COLUMN = {"calls_sim": "Call Start Time", "calls_cdesk": "Action Created At", "notes": "Action Created At"}
+HISTORY_COLUMN = {"calls_sim": "Call Start Time", "calls_cdesk": "Action Created At", "notes": "Action Created At",
+                  **{key: HISTORY_ALL["at"] for key in HISTORY}}
 MIN_HISTORY_DAYS = 90
 # A spreadsheet has a cell limit and TeleCRM's history only grows. So the complete file is saved in the owner's Drive, and
 # the Sheet keeps the rows of the last 90 days (the owner's choice, 22 Dec 2026): for leads, activity or creation. The
 # cell caps hold however busy it gets: 3.9 million in all, and at most 6.5 million while a new leads tab loads.
 KEEP_DAYS = 90
-RECENT_BY = {"leads": ("Last Activity On", "Created On"), **{key: (col,) for key, col in HISTORY_COLUMN.items()}}
+RECENT_BY = {"leads": ("Last Activity On", "Created On"), **{key: (col,) for key, col in HISTORY_COLUMN.items() if key not in HISTORY}}
 TAB_CELLS = {"leads": 2_600_000, "calls_sim": 900_000, "calls_cdesk": 200_000, "notes": 200_000}
 PART_BYTES = 8 * 1024 * 1024  # a larger zip is saved in parts, which also keeps each file easy to copy elsewhere
 MAX_PARTS = 50
@@ -75,7 +88,8 @@ ZENRAD_CALLS = {"calls_sim": {**ZENRAD_CALL, "call_time": "Call Start Time", "ag
 NOT_SET_UP = (": unknown action", ": archive not set up: run setupArchive")  # receiver older than v10, or no Drive yet
 NOTICE_WORD = {"Export Leads": "Leads", "Activity Report": "Report"}  # "Your Leads download (...) is ready for download"
 # Calls before leads: the reports of the morning need yesterday's calls, and a problem with the big leads file must not cost them.
-GROUPS = {"all": ["calls_sim", "calls_cdesk", "notes", "leads"], "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
+# The past of the leads comes last for the same reason.
+GROUPS = {"all": ["calls_sim", "calls_cdesk", "notes", "leads", *HISTORY], "history": [*HISTORY], "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
 CHUNK_ROWS = 2000          # rows per call to the Sheet receiver
 MAX_ROWS = 5_000_000       # refuse anything larger than this per file
 DOWNLOAD_WAIT_MS = 180_000  # once "Download File" is clicked
@@ -546,6 +560,19 @@ def deliver(key: str, path: str, url: str, secret: str, now: datetime) -> dict:
             "rows_in_file": len(body), "saved_file": saved, "note": note, **({"file_from_day": oldest} if oldest else {}), **ids}
 
 
+def deliver_history(key: str, path: str, now: datetime) -> dict:
+    """What happened to the leads, straight to Zenrad. Nothing is kept anywhere else."""
+    kind, columns = HISTORY[key]
+    header, body = read_csv(path)
+    if not MUST_HAVE[key] <= set(header):
+        raise Stop("the export file does not have the columns of '%s'" % EXPORTS[key][1])
+    oldest = check_history(key, header, body, now)
+    at = {name: header.index(col) for name, col in {**HISTORY_ALL, **columns}.items()}
+    rows = [{**{name: row[i] for name, i in at.items()}, "at": parse_when(row[at["at"]])} for row in body]
+    zenrad = zenrad_feed.feed_history(kind, rows, now)
+    return {"result": "sent" if zenrad["result"] == "updated" else "not sent", "rows_in_file": len(body), "file_from_day": oldest, "zenrad": zenrad}
+
+
 def run(which: list[str]) -> dict:
     from playwright.sync_api import sync_playwright
 
@@ -565,10 +592,10 @@ def run(which: list[str]) -> dict:
             del user, password
             for key in which:
                 item, setup, _ = EXPORTS[key]
-                if key != which[0]:
-                    reload_leads(page)
-                open_leads(page)
                 try:
+                    if key != which[0]:
+                        reload_leads(page)
+                    open_leads(page)
                     click_actions_item(page, item)
                     open_setup(page, setup)
                     if key in HISTORY_COLUMN:
@@ -579,9 +606,19 @@ def run(which: list[str]) -> dict:
                         report["exports"][key] = {"result": "skipped: " + str(e)}  # look at it with the owner's yes
                         page.keyboard.press("Escape")
                         continue
+                    if key in HISTORY and not stops_capture(str(e)):  # never switches the other exports off
+                        report["exports"][key] = {"result": "skipped: " + str(e)}
+                        break
                     raise
                 try:
-                    report["exports"][key] = deliver(key, path, url, secret, datetime.now(IST))
+                    if key in HISTORY:
+                        report["exports"][key] = deliver_history(key, path, datetime.now(IST))
+                    else:
+                        report["exports"][key] = deliver(key, path, url, secret, datetime.now(IST))
+                except Stop as e:
+                    if key not in HISTORY or stops_capture(str(e)):
+                        raise
+                    report["exports"][key] = {"result": "skipped: " + str(e)}
                 finally:
                     os.remove(path)  # the file never outlives this step
                 page.keyboard.press("Escape")
@@ -598,7 +635,7 @@ def main() -> int:
                                            "ZENRAD_KEY", "ZENRAD_URL", "ZENRAD_SITE_KEY", "ZENRAD_SITE")]
     try:
         report, code = {"result": "done", **run(which)}, 0
-        if any(r["result"] != "copied" for r in report["exports"].values()):  # a skipped export must not look like success
+        if any(r["result"] not in ("copied", "sent") for r in report["exports"].values()):  # a skipped export must not look like success
             report["result"], code = "incomplete", 1
     except Stop as e:
         report, code = {"result": "stopped", "reason": str(e), **REPORT}, 1
