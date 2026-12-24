@@ -14,6 +14,10 @@ What it does, once per run:
    alone too; the Sheet keeps the First Successful Call it has and gets no new ones.
    Pass A also finds each new lead's TeleCRM ID: it opens the lead by clicking its name, reads the ID from the page
    address and closes it again (IDs already in the Sheet are not opened again; at most 40 leads per run).
+   Last, a short look at the newest arrivals, sorted by Created On (24 Dec 2026). A lead nobody has touched has no Last
+   Activity yet, so the two passes cannot see it: website enquiries showed up only after somebody had called them. It
+   looks at the leads of the last 3 hours, at most 3 pages, with the same limits on opening leads. A problem with this
+   look never stops the run; a CAPTCHA, login page or block still does.
 4. Joins the two passes on a key: SHA-256 of Name + Created On + Lead Source. The lead's name is sent to the Sheet (the
    owner asked for it on 20 Dec 2026), with anything that looks like a phone number or email taken out. Phone, email and
    call recordings are never read as columns.
@@ -96,6 +100,8 @@ HARD_MAX_OPENS = 60   # most leads opened per run to read their TeleCRM ID
 LEAD_ID_RX = re.compile(r"/l/([0-9a-f]{24})(?:[/?#]|$)")
 OVERLAP = timedelta(minutes=15)
 NEW_LEAD_WINDOW = timedelta(hours=3)  # only leads created this recently are ever opened to read their ID
+ARRIVAL_PAGES = 3     # the look at the newest arrivals reads at most this many pages
+UPLOADED = "excel"    # leads of an uploaded list are never opened: they can be thousands. The export brings their IDs.
 FIRST_RUN_WINDOW = timedelta(hours=24)
 
 
@@ -413,11 +419,11 @@ def sort_newest_first(page) -> None:
         raise Stop("could not sort by Last Activity On newest first (page changed)")
 
 
-def read_pass(page, wanted: list[str], since: datetime, max_pages: int, ids=None) -> tuple[list[list[str | None]], int, bool]:
+def read_pass(page, wanted: list[str], since: datetime, max_pages: int, ids=None, by: str = "Last Activity On") -> tuple[list[list[str | None]], int, bool]:
     """Read rows page by page until they are older than `since`. Returns rows, pages read, and whether it reached
     `since` (False means it hit the page limit first). With `ids`, also reads each new lead's TeleCRM ID."""
     out: list[list[str | None]] = []
-    last_col = wanted.index("Last Activity On")
+    last_col = wanted.index(by)
     for page_no in range(1, max_pages + 1):
         rows = page.evaluate(ROWS_JS, wanted)
         if rows and any(c is None for c in rows[0]["cells"]):
@@ -461,7 +467,8 @@ class LeadIds:
 
     def __init__(self, ask, max_opens: int, new_since: datetime | None = None):
         self.ask, self.max_opens, self.new_since = ask, max_opens, new_since
-        self.skipped_old = 0
+        self.skipped_old = self.uploaded = 0
+        self.sorted_by = "Last Activity On"  # the column the list is sorted by, newest first
         self.found: dict[str, str] = {}
         self.known = self.opened = self.pending = 0
         self.side_effect: bool | None = None
@@ -495,6 +502,9 @@ class LeadIds:
             created = parse_when_iso(clean_value("Created On", row["cells"][ci] or ""))
             if created is None or created < self.new_since:  # not a brand-new lead: never opened
                 self.skipped_old += 1
+                continue
+            if (row["cells"][si] or "").strip().lower() == UPLOADED:
+                self.uploaded += 1
                 continue
             if self.broken or self.opened >= self.max_opens:
                 self.pending += 1
@@ -533,7 +543,7 @@ class LeadIds:
             return ""
         self.opened += 1
         # The list must still be the same view, sorted the same way; otherwise stop opening leads this run.
-        if LEAD_ID_RX.search(urlsplit(page.url).path) or "arrow-down" not in (page.evaluate(SORT_ICON_JS, "Last Activity On") or ""):
+        if LEAD_ID_RX.search(urlsplit(page.url).path) or "arrow-down" not in (page.evaluate(SORT_ICON_JS, self.sorted_by) or ""):
             self.broken = True
         if self.side_effect is None:  # does viewing a lead change its Last Activity? (checked once per run)
             # Compare only the exact time ("20/12/2026 15:53:30"), not the "4s ago" part that moves on its own, and
@@ -548,6 +558,49 @@ class LeadIds:
             except Exception:
                 pass
         return m.group(1) if m else ""
+
+
+def sort_by_arrival(page) -> None:
+    """Newest arrival first. The saved view may be sorted this way already."""
+    for _ in range(3):
+        if "arrow-down" in (page.evaluate(SORT_ICON_JS, "Created On") or ""):
+            return
+        header = page.locator("th, [role=columnheader]").filter(has_text=re.compile(r"^\s*Created On"))
+        if not header.count():
+            break
+        header.first.click(timeout=5000)
+        pause(page, 3, 5)
+        check_page(page)
+    raise Stop("could not sort by Created On newest first")
+
+
+def read_arrivals(page, ids: LeadIds, since: datetime, report: dict) -> tuple[list[str], list[list[str | None]]]:
+    """Leads created after `since` that have no ID in the Sheet yet: usually leads nobody has touched. Returns the columns
+    and the rows of the ones whose ID could be read now. A real stop condition ends the run; anything else only this look."""
+    found_before, look = set(ids.found), {"result": "done", "rows": 0, "new": 0}
+    report["arrivals"] = look
+    try:
+        back_to_saved_view(page)
+        cols = set_columns(page, [], PASS_A_TICK, SAVED_COLUMNS + PASS_A_TICK, swap=(REPLY_INSTEAD_OF, REPLY_COLUMN))
+        sort_by_arrival(page)
+        ids.sorted_by = "Created On"
+        rows, _, _ = read_pass(page, cols, since, ARRIVAL_PAGES, ids, by="Created On")
+        times = [t for t in (parse_when(r[cols.index("Created On")] or "") for r in rows) if t]
+        if times != sorted(times, reverse=True):
+            raise Stop("the list is not sorted by Created On")
+    except Exception as e:  # noqa: BLE001
+        try:
+            check_page(page)  # a CAPTCHA, a login page, a block: that ends the run
+        except Stop:
+            raise
+        except Exception:  # noqa: BLE001  the page is gone; what the two passes read is kept
+            pass
+        look["result"] = "left out: " + (str(e) if isinstance(e, Stop) else type(e).__name__)
+        return [], []
+    ni, ci, si = (cols.index(c) for c in KEY_COLUMNS)
+    fresh = [r for r in rows if lead_key(r[ni] or "", clean_value("Created On", r[ci] or ""), r[si] or "") in set(ids.found) - found_before]
+    look.update(rows=len(rows), new=len(fresh))
+    return cols, fresh
 
 
 def collect(rows_a, rows_b, cols_a, cols_b, found_ids: dict[str, str] | None = None) -> dict[str, dict[str, str]]:
@@ -683,6 +736,7 @@ def run() -> dict:
             ids = LeadIds(lambda keys: call_receiver(url, secret, {"action": "ids", "keys": keys}).get("ids") or {},
                           max_opens, started - NEW_LEAD_WINDOW)
             rows_a, pages_a, done_a = read_pass(page, cols_a, since, max_pages, ids)
+            waiting = ids.pending
 
             back_to_saved_view(page)
             cols_b = [c for c in SAVED_COLUMNS if c not in PASS_B_UNTICK] + PASS_B_TICK
@@ -691,6 +745,7 @@ def run() -> dict:
             if backfill:
                 set_page_size(page, BACKFILL_PAGE_SIZE)
             rows_b, pages_b, done_b = read_pass(page, cols_b, since, max_pages)
+            cols_c, rows_c = read_arrivals(page, ids, started - NEW_LEAD_WINDOW, report) if max_opens and not ids.receiver_too_old else ([], [])
         finally:
             if size_changed:  # put TeleCRM's page size back to 20, unless the page is a stop page
                 try:
@@ -705,11 +760,14 @@ def run() -> dict:
     records = collect(rows_a, rows_b, cols_a, cols_b, ids.found)
     newest = max((parse_when_iso(r.get("Last Activity On")) for r in records.values() if r.get("Last Activity On")),
                  default=None)
+    # The leads of the look at the arrivals come on top. They do not move the watermark: opening them gave them a Last
+    # Activity, so the next run reads them completely.
+    records = {**collect(rows_c, [], cols_c, [], ids.found), **records}
     rows = [{"lead_key": k, **{col: v for col, v in r.items() if col not in ZENRAD_ONLY}} for k, r in records.items()]
     # If a pass hit the page limit, keep the old watermark so the next run catches up instead of skipping leads.
     # The first run has no old watermark: it starts from what it read (older leads are not backfilled).
     # Leads still waiting for their ID are read again next run: keep the watermark until none are left.
-    moved = bool(newest and not ids.pending and ((done_a and done_b) or not mark or redo_hours) and not backfill)
+    moved = bool(newest and not waiting and ((done_a and done_b) or not mark or redo_hours) and not backfill)
     if moved and mark and newest < mark:
         moved = False  # never move the watermark backwards
     watermark = newest.isoformat() if moved else (mark.isoformat() if mark else None)
@@ -727,7 +785,7 @@ def run() -> dict:
                    "watermark_moved": moved, "whatsapp_times_read": REPLY_COLUMN in cols_a, "last_call_read": CALL_COLUMN in cols_b,
                    "lead_ids": {"already_known": ids.known, "opened": ids.opened, "new_found": len(ids.found),
                                 "waiting": ids.pending, "stopped_opening": ids.broken,
-                                "older_without_id_left_alone": ids.skipped_old,
+                                "older_without_id_left_alone": ids.skipped_old, "uploaded_left_for_the_export": ids.uploaded,
                                 "viewing_changed_last_activity": ids.side_effect,
                                 "sheet_receiver_needs_update": ids.receiver_too_old}})
     if not backfill:
