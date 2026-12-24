@@ -471,11 +471,11 @@ class PastSite(FakeSite):
         self.newest = newest or {}
 
     def ask(self, path, body=None):
-        if path in ("history-state", "history"):
+        if path in ("history-state", "history", "history-done"):
             self.asked.append((path, body))
             if self.fail and self.fail[0] == path:
                 raise feed.FeedError(self.fail[1])
-            return self.newest if path == "history-state" else {"changed": len(body["rows"])}
+            return self.newest if path == "history-state" else {"ok": True} if path == "history-done" else {"changed": len(body["rows"])}
         return super().ask(path, body)
 
 
@@ -497,6 +497,7 @@ class PastTests(unittest.TestCase):
         rows = [self.owner(1), self.owner(17), self.owner(18), self.owner(21), self.owner(21)]
         report, sent = self.go("owner", rows, PastSite())
         self.assertEqual((report, len(sent)), ({"result": "updated", "usable": 4, "sent": 4, "new_or_changed": 4}, 4))
+        self.assertEqual(self.go("owner", rows, site := PastSite()) and [path for path, _ in site.asked], ["check", "history-state", "history", "history-done"])
         self.assertEqual(sent[0], {"lead": A, "at": "2026-11-30T19:30:00Z", "old_owner": "One", "new_owner": "Two", "who": ""})
         report, sent = self.go("owner", rows, PastSite({"owner": "2026-12-20T19:30:00.000Z"}))
         self.assertEqual([row["at"] for row in sent], ["2026-12-16T19:30:00Z", "2026-12-17T19:30:00Z", "2026-12-20T19:30:00Z"])

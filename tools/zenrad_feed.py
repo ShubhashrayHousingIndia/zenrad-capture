@@ -536,6 +536,8 @@ def feed_history(kind: str, rows: list[dict], now: datetime) -> dict:
         clean = history_rows(kind, rows, now)
         since = stamp(newest - timedelta(days=HISTORY_DAYS[kind])) if newest else ""
         recent = [row for row in clean if row["at"] >= since]
-        return {"result": "updated", "usable": len(clean), "sent": len(recent), "new_or_changed": zenrad.history(kind, recent)}
+        changed = zenrad.history(kind, recent)
+        zenrad.ask("history-done", {})  # Zenrad works out its history screen now, so that nobody waits for it
+        return {"result": "updated", "usable": len(clean), "sent": len(recent), "new_or_changed": changed}
     except Exception as e:
         return {"result": "not updated", "reason": str(e) if isinstance(e, FeedError) else "unexpected problem (%s)" % type(e).__name__}
