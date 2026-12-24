@@ -38,7 +38,9 @@ class FakeZenrad:
             return [{"project": x["project"]} for x in self.leads.values() if "," not in (x.get("project") or ",")]
         if path.startswith("leads?select=id,name,source,created_at&or="):
             spans = re.findall(r"gte\.([^,]+),created_at\.lt\.([^)]+)\)", query)
-            return [x for x in self.leads.values() if any(a <= feed.stamp(feed.when(x["created_at"])) < b for a, b in spans)]
+            last, most = re.search(r"&id=gt\.(\w+)&order=id&limit=(\d+)", query).groups()
+            fit = [x for x in self.leads.values() if x["id"] > last and any(a <= feed.stamp(feed.when(x["created_at"])) < b for a, b in spans)]
+            return sorted(fit, key=lambda x: x["id"])[:int(most)]
         if path.startswith("leads"):
             ids = re.search(r"in\.\((.*)\)", query).group(1).split(",")
             return [{**{k: v for k, v in self.leads[i].items() if k != "assignee"},
@@ -189,6 +191,15 @@ class LeadTests(FeedCase):
             db = self.db(leads=[stored(A)])
             self.assertEqual(feed.feed_leads("t", [lead(""), *others], capture.clean_name, from_list=True)["found_by_name_and_minute"], 0)
         self.assertEqual(feed.feed_leads("t", [lead("")], capture.clean_name)["found_by_name_and_minute"], 0)  # exports have IDs
+
+    def test_thousands_of_leads_in_one_minute_are_all_looked_at(self):
+        crowd = [stored("%024x" % k, name="Row %d" % k) for k in range(1, 2300)]
+        crowd += [stored("e" * 24, name="Twin"), stored("%024x" % 5000, name="Twin"), stored("f" * 24, name="Last One")]
+        db = self.db(leads=crowd)
+        rows = [lead("", name="Twin", status="Lost"), lead("", name="Last One", status="Follow-up")]
+        report = feed.feed_leads("t", rows, capture.clean_name, from_list=True)
+        self.assertEqual(db.sent("p_leads"), [{"id": "f" * 24, "status": "Follow-up"}])  # the twins cannot be told apart
+        self.assertEqual((report["found_by_name_and_minute"], report["without_telecrm_id"]), (1, 1))
 
     def test_a_phone_number_in_a_stored_name_is_taken_out(self):
         have = {A: stored(A, name="Asha9876543210"), B: stored(B, name="asha12345")}

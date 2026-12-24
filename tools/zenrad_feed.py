@@ -120,11 +120,20 @@ class Zenrad:
         return have
 
     def created_in(self, minutes: list[datetime]) -> list[dict]:
+        """Every lead of these minutes, page by page: thousands can share one minute after a list was uploaded into TeleCRM. With
+        some of them missing, a lead could look like the only one of its name and minute, and be taken for another."""
         rows = []
         for i in range(0, len(minutes), FIND_MINUTES):
             spans = ",".join("and(created_at.gte.%s,created_at.lt.%s)" % (stamp(m), stamp(m + timedelta(minutes=1)))
                              for m in minutes[i:i + FIND_MINUTES])
-            rows += self.ask("leads?select=id,name,source,created_at&or=(%s)&limit=%d" % (quote(spans, safe="(),.:"), PAGE)) or []
+            last = "0"
+            while True:
+                page = self.ask("leads?select=id,name,source,created_at&or=(%s)&id=gt.%s&order=id&limit=%d"
+                                % (quote(spans, safe="(),.:"), last, PAGE)) or []
+                rows += page
+                if len(page) < PAGE:
+                    break
+                last = page[-1]["id"]
         return rows
 
     def projects(self) -> set[str]:
