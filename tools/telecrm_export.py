@@ -47,6 +47,8 @@ HISTORY = {
     "past_owner": ("owner", {"old_owner": "Assigned From name", "new_owner": "Assigned To name"}),
     "past_whatsapp": ("whatsapp", {"incoming": "WhatsApp Message Type", "template": "Template Name", "campaign": "Campaign Name", "status": "Message Status"}),
 }
+# Columns that are taken along when the export has them (the owner added "Error Code" on 25 Dec 2026).
+HISTORY_MORE = {"past_whatsapp": {"error": "Error Code"}}
 HISTORY_ALL = {"lead": "Lead id", "at": "Action Created At", "who": "Action Created By name"}
 # TeleCRM names every activity file just "Report download-<date time>", so check the columns before a file may replace a tab.
 MUST_HAVE = {
@@ -567,7 +569,8 @@ def deliver_history(key: str, path: str, now: datetime) -> dict:
     if not MUST_HAVE[key] <= set(header):
         raise Stop("the export file does not have the columns of '%s'" % EXPORTS[key][1])
     oldest = check_history(key, header, body, now)
-    at = {name: header.index(col) for name, col in {**HISTORY_ALL, **columns}.items()}
+    more = {name: col for name, col in HISTORY_MORE.get(key, {}).items() if col in header}
+    at = {name: header.index(col) for name, col in {**HISTORY_ALL, **columns, **more}.items()}
     rows = [{**{name: row[i] for name, i in at.items()}, "at": parse_when(row[at["at"]])} for row in body]
     zenrad = zenrad_feed.feed_history(kind, rows, now)
     return {"result": "sent" if zenrad["result"] == "updated" else "not sent", "rows_in_file": len(body), "file_from_day": oldest, "zenrad": zenrad}

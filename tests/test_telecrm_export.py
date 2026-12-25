@@ -191,6 +191,17 @@ class PastTests(unittest.TestCase):
         with self.assertRaisesRegex(Stop, "does not have the columns"):
             export.deliver_history("past_status", path, now)
 
+    def test_the_error_code_goes_along_when_the_export_has_it(self):
+        header, now = WrongFileTests.HEADERS["past_whatsapp"], datetime(2026, 12, 25, 12, 0, tzinfo=export.IST)
+        row = ["Outgoing WhatsApp", "-", "-", "01/05/2026 10:00:05", "hello", "Failed", "a" * 24]
+        for more, code, wanted in (([], [], None), (["Error Code"], ["131049"], "131049")):
+            path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "export.csv"
+            path.write_text("\n".join(",".join(r) for r in ([*header, *more], [*row, *code])))
+            with patch.object(export.zenrad_feed, "feed_history", return_value={"result": "updated", "sent": 1}) as fed:
+                self.assertEqual(export.deliver_history("past_whatsapp", path, now)["result"], "sent")
+            self.assertEqual(fed.call_args.args[1][0].get("error"), wanted)
+            self.assertEqual(export.zenrad_feed.history_rows("whatsapp", fed.call_args.args[1], now)[0].get("error"), wanted)
+
 
 class WrongFileTests(unittest.TestCase):
     """A file with another export's columns must never reach the Sheet."""
