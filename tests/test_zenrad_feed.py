@@ -482,6 +482,16 @@ class PastSite(FakeSite):
 class PastTests(unittest.TestCase):
     """What happened to the leads goes to Zenrad's own server alone: everything once, then the last days."""
 
+    def test_a_busy_database_is_asked_once_more_a_little_later(self):
+        rows = [{"lead": A, "at": NOW, "old_owner": "One", "new_owner": "Two", "who": "Three"}]
+        busy = PastSite()
+        plain, left = busy.ask, [feed.FeedError("Zenrad answered HTTP 500")]
+        busy.ask = lambda path, body=None: (_ for _ in ()).throw(left.pop()) if path == "history-done" and left else plain(path, body)
+        with patch.object(feed.time, "sleep") as rest:
+            self.assertEqual(self.go("owner", rows, busy)[0]["result"], "updated")
+            rest.assert_called_once_with(feed.REST_S)
+            self.assertEqual(self.go("owner", rows, PastSite(fail=("history-done", "Zenrad answered HTTP 500")))[0]["result"], "not updated")
+
     def go(self, kind, rows, site, env=None):
         with patch.dict(os.environ, env or {"ZENRAD_URL": URL, "ZENRAD_KEY": KEY, "ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}, clear=True), \
                 patch.object(feed.Zenrad, "ask", autospec=True, side_effect=lambda z, path, body=None: site.ask(path, body)) as asked:

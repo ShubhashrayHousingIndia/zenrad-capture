@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,7 @@ SEND_LEADS, SEND_CALLS = 500, 1500  # rows per import
 CALL_DAYS, MAX_CALL_DAYS = 10, 120  # calls are compared this far back, further when Zenrad has fallen behind
 FIND_LEADS, FIND_MINUTES = 400, 20   # leads without an ID looked up per run; creation minutes per question
 TIMEOUT_S = 60
+REST_S = 30
 # TeleCRM's name for a WhatsApp message to many: "@<its name>-bulk-messaging-at-<day>-<month>-<year>[-<hour>-<minute>-<second>-<number>]<more>"
 BULK_RX = re.compile(r"@?(.*?)[-_ ]*bulk-messaging(?:-at)?-(\d\d)-(\d\d)-(\d{4})(?:-(\d\d)-(\d\d)-(\d\d)-\d+)?(.*)", re.I | re.S)
 INDIA = timezone(timedelta(hours=5, minutes=30))
@@ -537,7 +539,11 @@ def feed_history(kind: str, rows: list[dict], now: datetime) -> dict:
         since = stamp(newest - timedelta(days=HISTORY_DAYS[kind])) if newest else ""
         recent = [row for row in clean if row["at"] >= since]
         changed = zenrad.history(kind, recent)
-        zenrad.ask("history-done", {})  # Zenrad works out its history screen now, so that nobody waits for it
+        try:
+            zenrad.ask("history-done", {})  # Zenrad works out its history screen now, so that nobody waits for it
+        except FeedError:  # right after a long list its database can be busy (seen 27 Dec 2026): once more, a little later
+            time.sleep(REST_S)
+            zenrad.ask("history-done", {})
         return {"result": "updated", "usable": len(clean), "sent": len(recent), "new_or_changed": changed}
     except Exception as e:
         return {"result": "not updated", "reason": str(e) if isinstance(e, FeedError) else "unexpected problem (%s)" % type(e).__name__}
