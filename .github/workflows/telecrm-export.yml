@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       which:
-        description: "all, leads, activity or history"
+        description: "all, leads, activity, history or whatsapp"
         default: "all"
 
 permissions:

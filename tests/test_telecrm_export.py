@@ -138,6 +138,8 @@ class PastTests(unittest.TestCase):
 
     ENV = {"TELECRM_USER": "u", "TELECRM_PASS": "p", "SHEET_WEBHOOK_URL": "w", "SHEET_SECRET": "s"}
 
+    after_waiting = None  # what the page shows after a click that was held up
+
     def go(self, which, past=None, download=None):
         def fetch(page, tmpdir, word):
             step = next(steps)
@@ -152,7 +154,7 @@ class PastTests(unittest.TestCase):
         with patch.dict("os.environ", self.ENV), patch.dict("sys.modules", {"playwright": Mock(), "playwright.sync_api": MagicMock()}), \
                 patch.dict(export.REPORT, {"exports": {}}, clear=True), patch.multiple(
                     export, check_robots=Mock(), sign_in_once=Mock(), open_leads=Mock(), reload_leads=Mock(), click_actions_item=Mock(), open_setup=Mock(),
-                    choose_all_history=Mock(), pause=Mock(), download=fetch, deliver=Mock(return_value={"result": "copied"}),
+                    choose_all_history=Mock(), pause=Mock(), download=fetch, deliver=Mock(return_value={"result": "copied"}), check_page=Mock(side_effect=self.after_waiting),
                     deliver_history=Mock(side_effect=done if isinstance(done, Exception) else None, return_value=done)):
             try:
                 return {key: one["result"] for key, one in export.run(which)["exports"].items()}
@@ -168,6 +170,18 @@ class PastTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.assertEqual(self.go(["leads", "past_status", "past_owner"], download=[None, Stop(reason)]), {"leads": "copied", "past_status": "skipped: " + reason})
         self.assertEqual(self.go(["leads", "past_status"], past=Stop("the export covers only recent days; the tab was not touched"))["leads"], "copied")
+
+    def test_a_click_that_is_held_up_is_tried_once_more(self):
+        late = type("TimeoutError", (Exception,), {})("names a customer")
+        self.assertEqual(self.go(["leads", "past_whatsapp"], download=[late, None, None]), {"leads": "copied", "past_whatsapp": "sent"})
+        self.assertEqual(self.go(["leads", "past_whatsapp"], download=[None, late, None]), {"leads": "copied", "past_whatsapp": "sent"})
+        got = self.go(["calls_sim", "leads", "past_whatsapp"], download=[late, late, None, None])  # the others go on
+        self.assertTrue(got.pop("calls_sim").startswith("skipped: waited too long at"))
+        self.assertEqual(got, {"leads": "copied", "past_whatsapp": "sent"})
+        with self.assertRaises(ValueError):  # anything else is not repeated
+            self.go(["leads"], download=[ValueError("x"), None])
+        with patch.object(PastTests, "after_waiting", Stop("login page appeared")), self.assertRaisesRegex(Stop, "login page"):
+            self.go(["leads"], download=[late, None])
 
     def test_account_problems_stop_everything_as_before(self):
         for reason in ("login page appeared", "access denied or rate limit", "CAPTCHA or human check appeared; a person must deal with it in the browser"):
@@ -525,6 +539,16 @@ class ReadyNoticeTests(unittest.TestCase):
         with self.assertRaisesRegex(Stop, "does not name a Report"):
             self.stacked((NOTICE % "03:31", REPORT))
         self.fetch.assert_not_called()
+
+    def test_what_stands_in_front_is_named_without_its_text(self):
+        self.page.set_content("""<button>Download</button><div class="toast Asha98765 p-2" role="alert" style="position:fixed;inset:0">Call Asha on 98765 43210. Renew your license</div>""")
+        with self.assertRaises(Exception):
+            export.press(self.page.get_by_role("button", name="Download"), "the Download button", 300)
+        self.assertEqual(export.STEP["name"], "the Download button")
+        seen = export.STEP["in_the_way"]
+        self.assertIn("div.toast", seen)
+        self.assertIn("license", seen)
+        self.assertNotRegex(seen, r"\d|Call|on 9")
 
     def test_direct_link(self):
         self.click(f'<a href="{REPORT}" target="_blank"><span>Download File</span></a>')

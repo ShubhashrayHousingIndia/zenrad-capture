@@ -91,7 +91,7 @@ NOT_SET_UP = (": unknown action", ": archive not set up: run setupArchive")  # r
 NOTICE_WORD = {"Export Leads": "Leads", "Activity Report": "Report"}  # "Your Leads download (...) is ready for download"
 # Calls before leads: the reports of the morning need yesterday's calls, and a problem with the big leads file must not cost them.
 # The past of the leads comes last for the same reason.
-GROUPS = {"all": ["calls_sim", "calls_cdesk", "notes", "leads", *HISTORY], "history": [*HISTORY], "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
+GROUPS = {"all": ["calls_sim", "calls_cdesk", "notes", "leads", *HISTORY], "history": [*HISTORY], "whatsapp": ["past_whatsapp"], "leads": ["leads"], "activity": ["calls_sim", "calls_cdesk", "notes"]}
 CHUNK_ROWS = 2000          # rows per call to the Sheet receiver
 MAX_ROWS = 5_000_000       # refuse anything larger than this per file
 DOWNLOAD_WAIT_MS = 180_000  # once "Download File" is clicked
@@ -169,8 +169,38 @@ def fetch_report(url: str, path: str) -> None:
         conn.close()
 
 
+# What stands in front of a button that could not be clicked: tags and class names only, and which of these words are in it.
+# Never its text, which could name a customer: the log is public.
+IN_THE_WAY_JS = """(el, words) => {
+  const r = el.getBoundingClientRect(), top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+  if (!top) return 'outside the window';
+  if (el.contains(top) || top.contains(el)) return el.closest('[disabled], [aria-disabled=true]') ? 'switched off' : 'nothing';
+  const names = [], clean = s => String(s).toLowerCase().replace(/[^a-z_-]+/g, ' ').trim().split(' ').filter(w => w.length > 2 && w.length < 30).slice(0, 3);
+  for (let n = top; n && n !== document.body && names.length < 5; n = n.parentElement) names.push([n.tagName.toLowerCase(), ...clean(n.getAttribute('class') || '')].join('.'));
+  const box = top.closest('[role=dialog], [role=alert], [class*=toast], [class*=notif], [class*=popup], [class*=modal], [class*=overlay]') || top;
+  const text = (box.innerText || '').toLowerCase();
+  return names.join(' < ') + ' [' + words.filter(w => text.includes(w)).join(', ') + ']';
+}"""
+KNOWN_WORDS = ["download file", "in progress", "in queue", "download ready", "failed", "license", "expire", "renew", "upgrade", "payment", "update", "refresh",
+               "new version", "maintenance", "notification", "allow", "offer", "survey", "rate us", "loading"]
+STEP = {"name": "sign in"}  # where the run is, so that a wait that ended can be named
+
+
+def press(target, what: str, timeout: int = 8000) -> None:
+    STEP["name"] = what
+    try:
+        target.click(timeout=timeout)
+    except Exception:
+        try:
+            STEP["in_the_way"] = str(target.evaluate(IN_THE_WAY_JS, KNOWN_WORDS))[:400]
+        except Exception:  # the button is gone
+            STEP["in_the_way"] = "the button is gone"
+        raise
+
+
 def reload_leads(page) -> None:
     """After an export its panel stays open over the list, so start the next export from a freshly loaded list."""
+    STEP["name"] = "load the list again"
     page.goto(ORIGIN + LEADS_PATH, wait_until="domcontentloaded", timeout=45000)
     pause(page, 5, 7)
     check_page(page)
@@ -186,14 +216,14 @@ def click_actions_item(page, item: str) -> None:
     vis = [i for i in range(min(btn.count(), 5)) if btn.nth(i).is_visible()]
     if not vis:
         raise Stop("the Actions button was not found (page changed)")
-    btn.nth(vis[0]).click(timeout=8000)
+    press(btn.nth(vis[0]), "the Actions button")
     pause(page, 2, 3)
     entry = page.get_by_text(item, exact=True)
     ev = [i for i in range(min(entry.count(), 5)) if entry.nth(i).is_visible()]
     if not ev:
         page.keyboard.press("Escape")
         raise Stop("'%s' is not in the Actions menu (page changed)" % item)
-    entry.nth(ev[0]).click(timeout=8000)
+    press(entry.nth(ev[0]), "the Actions menu")
     pause(page, 4, 6)
     check_page(page)
 
@@ -203,7 +233,7 @@ def open_setup(page, setup: str) -> None:
     cv = [i for i in range(min(cfg.count(), 5)) if cfg.nth(i).is_visible()]
     if not cv:
         raise Stop("the saved export setup '%s' was not found (page changed)" % setup)
-    cfg.nth(cv[0]).click(timeout=8000)
+    press(cfg.nth(cv[0]), "the saved setup")
     pause(page, 5, 7)
     check_page(page)
 
@@ -214,13 +244,13 @@ def choose_all_history(page) -> None:
     if box.count() != 1:
         raise Stop("the export date range was not found (page changed)")
     if box.inner_text().strip() != ALL_TIME:
-        box.click(timeout=8000)
+        press(box, "the date range")
         pause(page, 1, 2)
         choice = page.get_by_role("option", name=ALL_TIME, exact=True).filter(visible=True)
         if choice.count() != 1:
             page.keyboard.press("Escape")
             raise Stop("the export date range does not offer '%s' (page changed)" % ALL_TIME)
-        choice.click(timeout=8000)
+        press(choice, "the date range, All")
         pause(page, 5, 7)
         check_page(page)
     if box.count() != 1 or box.inner_text().strip() != ALL_TIME:
@@ -357,6 +387,7 @@ def save_ready_file(page, link, path: str) -> None:
 
     page.on("download", on_download)
     page.context.route("**/*", intercept)
+    STEP["name"] = "the Download File link"
     try:
         link.click(timeout=10000, no_wait_after=True)
         for _ in range(DOWNLOAD_WAIT_MS // 250):
@@ -443,7 +474,8 @@ def download(page, tmpdir: str, word: str) -> str:
     if len(before) >= 10:
         raise Stop("too many previous download notices")
     before_keys = {notice_key(link) for link in before}
-    btn.nth(vis[0]).click(timeout=10000)
+    press(btn.nth(vis[0]), "the Download button", 10000)
+    STEP["name"] = "wait for the file"
     for _ in range(READY_WAIT_S // 10):
         page.wait_for_timeout(10000)
         check_page(page)
@@ -576,6 +608,40 @@ def deliver_history(key: str, path: str, now: datetime) -> dict:
     return {"result": "sent" if zenrad["result"] == "updated" else "not sent", "rows_in_file": len(body), "file_from_day": oldest, "zenrad": zenrad}
 
 
+def waited_too_long(e: Exception) -> bool:
+    return type(e).__name__ == "TimeoutError"
+
+
+def fetch_one(page, key: str, tmpdir: str, fresh: bool):
+    """The file of one export, or None when a click could not be made twice. TeleCRM's page now and then holds a click up (seen on
+    26 and 27 Dec 2026): then once more from a freshly loaded list, never more. A stop is never repeated, and nothing here signs in."""
+    item, setup, _ = EXPORTS[key]
+    held_up = []
+    for _ in range(2):
+        STEP.pop("in_the_way", None)
+        try:
+            if not fresh or held_up:
+                reload_leads(page)
+            STEP["name"] = "open the list"
+            open_leads(page)
+            click_actions_item(page, item)
+            open_setup(page, setup)
+            if key in HISTORY_COLUMN:
+                choose_all_history(page)
+            path = download(page, tmpdir, NOTICE_WORD[item])
+            if held_up:
+                REPORT.setdefault("held_up", {})[key] = held_up
+            return path
+        except Exception as e:
+            if isinstance(e, Stop) or not waited_too_long(e):
+                raise
+            held_up.append(dict(STEP))
+            check_page(page)  # a login page, a CAPTCHA or a refusal still stops everything
+    REPORT.setdefault("held_up", {})[key] = held_up
+    REPORT["exports"][key] = {"result": "skipped: waited too long at '%s'" % held_up[-1]["name"]}
+    return None
+
+
 def run(which: list[str]) -> dict:
     from playwright.sync_api import sync_playwright
 
@@ -594,16 +660,10 @@ def run(which: list[str]) -> dict:
             sign_in_once(page, user, password)
             del user, password
             for key in which:
-                item, setup, _ = EXPORTS[key]
                 try:
-                    if key != which[0]:
-                        reload_leads(page)
-                    open_leads(page)
-                    click_actions_item(page, item)
-                    open_setup(page, setup)
-                    if key in HISTORY_COLUMN:
-                        choose_all_history(page)
-                    path = download(page, tmpdir, NOTICE_WORD[item])
+                    path = fetch_one(page, key, tmpdir, fresh=key == which[0])
+                    if not path:
+                        continue  # said in the report; the other exports go on
                 except Stop as e:
                     if str(e).startswith(("no Download button", "the saved export setup", "the export is not", "the export was not ready")):
                         report["exports"][key] = {"result": "skipped: " + str(e)}  # look at it with the owner's yes
@@ -652,7 +712,7 @@ def main() -> int:
                     if report["capture_switched_off"]:
                         fh.write("pause_capture=true\n")
     except Exception as e:  # Playwright messages can quote page content, so keep only the error type
-        report, code = {"result": "error", "type": type(e).__name__, **REPORT}, 1
+        report, code = {"result": "error", "type": type(e).__name__, "at": STEP["name"], **REPORT}, 1
     text = json.dumps(report, indent=2)
     for s in secrets:
         if s and len(s) >= 3:
