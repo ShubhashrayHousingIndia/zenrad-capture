@@ -58,6 +58,8 @@ Zenrad has, notes are never sent, and names go without phone numbers and emails.
 next follow-up and site visit dates (every run), and the rating and how often a lead came in (with the nightly export: the list does not
 show them). A follow-up date is kept after it has passed; only one that was still to come and is gone in TeleCRM is taken away. It refuses a database that is not Zenrad.
 A problem there stops nothing else: the report says "not updated" and why, and Zenrad shows that its data is getting old.
+After each update the feed asks Zenrad's own server once to write its messages to the callers in Teams. Who gets what, and whether anything is
+sent at all, is switched on in Zenrad; a problem there never makes an update a failed one. The report counts the messages, nothing more.
 To stop the feed, delete its secrets.
 
 Zenrad is moving from Supabase to Cloudflare (owner, 22 Dec 2026). Until the switch the feed updates both: `ZENRAD_URL` and

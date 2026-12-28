@@ -84,11 +84,11 @@ class Zenrad:
             self.headers["Authorization"] = "Bearer " + key
         self.open = urllib.request.build_opener(NoRedirect).open
 
-    def ask(self, path: str, body: dict | None = None):
+    def ask(self, path: str, body: dict | None = None, tries: int = 2):
         """One request, repeated once if the connection or the server failed: every import can safely be repeated."""
         data = None if body is None else json.dumps(body).encode("utf-8")
         problem = ""
-        for _ in range(2):
+        for _ in range(tries):
             req = urllib.request.Request(self.base + path, data=data, headers=self.headers, method="POST" if data else "GET")
             try:
                 with self.open(req, timeout=TIMEOUT_S) as resp:
@@ -181,6 +181,9 @@ class Zenrad:
         self.ask("rpc/record_sync", {"p_adapter": adapter, "p_ok": ok, "p_leads": done["leads"], "p_calls": done["calls"],
                                      "p_error": error})
 
+    def messages(self) -> dict:
+        return {}  # only Zenrad's own server writes messages
+
 
 class OnCloudflare(Zenrad):
     """The same on Cloudflare, through Zenrad's own server. Its key can only ask and import: it cannot delete or sign in."""
@@ -243,6 +246,16 @@ class OnCloudflare(Zenrad):
 
     def record(self, adapter: str, ok: bool, done: dict, error: str | None = None) -> None:
         self.ask("sync", {"adapter": adapter, "ok": ok, "leads": done["leads"], "calls": done["calls"], "error": error})
+
+    def messages(self) -> dict:
+        """The update is in: Zenrad may now write to the callers in Teams (new leads, reminders, the evening). Who gets what, and
+        whether anything is sent at all, is decided and switched on in Zenrad. Asked once: a problem here is never a failed
+        update, and what was not sent is sent after the next one."""
+        try:
+            sent = int(self.ask("teams", {}, tries=1)["sent"])
+        except (FeedError, KeyError, TypeError, ValueError) as e:
+            return {"messages": str(e) if isinstance(e, FeedError) else "unexpected answer"}
+        return {"messages": sent} if sent else {}
 
 
 def find_ids(rows: list[dict], zenrad: Zenrad, clean_name, taken: set[str]) -> list[dict]:
@@ -454,7 +467,7 @@ def feed_one(adapter: str, work, kind: type[Zenrad], url: str, key: str) -> dict
         zenrad = place  # from here on it is known to be Zenrad, and hears how it went
         done, report = work(zenrad)
         zenrad.record(adapter, True, done)
-        return {"result": "updated", "leads_changed": done["leads"], "calls_changed": done["calls"], **report}
+        return {"result": "updated", "leads_changed": done["leads"], "calls_changed": done["calls"], **report, **zenrad.messages()}
     except Exception as e:
         reason = str(e) if isinstance(e, FeedError) else "unexpected problem (%s)" % type(e).__name__
         if zenrad is not None:

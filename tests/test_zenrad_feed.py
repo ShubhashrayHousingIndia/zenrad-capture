@@ -27,7 +27,7 @@ class FakeZenrad:
         self.leads, self.calls = {x["id"]: dict(x) for x in leads}, {x["id"]: dict(x) for x in calls}
         self.asked, self.synced, self.fail = [], [], fail
 
-    def ask(self, path, body=None):
+    def ask(self, path, body=None, tries=2):
         self.asked.append((path.split("?")[0], body))
         if self.fail and path.startswith(self.fail[0]):
             raise feed.FeedError(self.fail[1])
@@ -65,8 +65,9 @@ class FakeZenrad:
 
 class FakeSite(FakeZenrad):
     """Zenrad's own server on Cloudflare: the same data, asked for in its own way."""
+    teams = {"sent": 0}
 
-    def ask(self, path, body=None):
+    def ask(self, path, body=None, tries=2):
         self.asked.append((path, body))
         if path == "check":
             return {"zenrad": 1}
@@ -91,6 +92,10 @@ class FakeSite(FakeZenrad):
             if self.fail and self.fail[0] == path:
                 raise feed.FeedError(self.fail[1])
             return {"changed": sum(len(s["ids"]) for s in body["sends"])}
+        if path == "teams":
+            if isinstance(self.teams, feed.FeedError):
+                raise self.teams
+            return self.teams
         self.synced.append(body)
 
     def sent(self, table):
@@ -279,7 +284,7 @@ class SafetyTests(FeedCase):
         old, new = FakeZenrad(leads=[stored(A)]), FakeSite(leads=[stored(A), stored(B, name="Only here")], calls=[known(call())])
         rows = [lead(A, status="Lost Not Interested", assignee="AB Asha Bose", first_call="2026-12-20T10:30:00+05:30"), lead("", name="Only here", status="Follow-up")]
         with patch.dict(os.environ, {"ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}), \
-                patch.object(feed.Zenrad, "ask", autospec=True, side_effect=lambda z, path, body=None: (new if isinstance(z, feed.OnCloudflare) else old).ask(path, body)):
+                patch.object(feed.Zenrad, "ask", autospec=True, side_effect=lambda z, path, body=None, tries=2: (new if isinstance(z, feed.OnCloudflare) else old).ask(path, body)):
             report = feed.feed_leads("t", rows, capture.clean_name, from_list=True)
             calls = feed.feed_calls("t", [call(), call(at="2026-12-21T11:00:00+05:30")], NOW)
             self.assertEqual([(r["result"], r["new"]) for r in (calls["supabase"], calls["cloudflare"])], [("updated", 2), ("updated", 1)])
@@ -292,6 +297,30 @@ class SafetyTests(FeedCase):
         self.assertEqual((again["supabase"], again["cloudflare"]["result"], again["cloudflare"]["leads_changed"]),
                          ({"result": "not updated", "reason": "Zenrad answered HTTP 503"}, "updated", 1))
         self.assertEqual([(s["ok"], s["adapter"]) for s in new.synced], [(True, "t")] * 3)
+
+    def test_messages_go_after_the_update_and_never_fail_it(self):
+        for answer, told in (({"sent": 0}, {}), ({"sent": 3}, {"messages": 3}), (None, {"messages": "unexpected answer"}), ({}, {"messages": "unexpected answer"}),
+                             (feed.FeedError("Zenrad answered HTTP 502"), {"messages": "Zenrad answered HTTP 502"})):
+            site = FakeSite(leads=[stored(A)])
+            site.teams = answer
+            with self.subTest(answer=answer), patch.dict(os.environ, {"ZENRAD_URL": "", "ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}), \
+                    patch.object(feed.OnCloudflare, "ask", side_effect=site.ask):
+                report = feed.feed_leads("t", [lead(A, status="Follow-up")], capture.clean_name)
+                self.assertEqual((report["result"], {k: v for k, v in report.items() if k == "messages"}), ("updated", told))
+                self.assertEqual([path for path, _ in site.asked][-2:], ["sync", "teams"])
+                self.assertEqual([s["ok"] for s in site.synced], [True])
+
+    def test_no_messages_after_a_failed_update(self):
+        site = FakeSite(leads=[stored(A)])
+        with patch.dict(os.environ, {"ZENRAD_URL": "", "ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}), patch.object(feed.OnCloudflare, "ask", side_effect=site.ask), \
+                patch.object(feed.OnCloudflare, "put", side_effect=feed.FeedError("Zenrad answered HTTP 500")):
+            self.assertEqual(feed.feed_leads("t", [lead(A, status="Follow-up")], capture.clean_name)["result"], "not updated")
+        self.assertNotIn("teams", [path for path, _ in site.asked])
+        self.assertEqual([s["ok"] for s in site.synced], [False])
+
+    def test_a_message_is_asked_for_once_only(self):
+        site, seen = self.answers(503, zenrad=feed.OnCloudflare(SITE, SITE_KEY))
+        self.assertEqual((site.messages(), len(seen)), ({"messages": "Zenrad answered HTTP 503"}, 1))
 
     def test_only_our_own_kind_of_site_and_key_is_accepted(self):
         for url, key in ((SITE.replace("https", "http"), SITE_KEY), ("https://zenrad.pages.dev.evil.example", SITE_KEY), (SITE + "/x", SITE_KEY),
@@ -381,7 +410,7 @@ class DetailTests(FeedCase):
     def test_supabase_is_never_sent_them(self):
         old, new = FakeZenrad(leads=[stored(A)]), FakeSite(leads=[stored(A, **self.HAS)])
         with patch.dict(os.environ, {"ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}), \
-                patch.object(feed.Zenrad, "ask", autospec=True, side_effect=lambda z, path, body=None: (new if isinstance(z, feed.OnCloudflare) else old).ask(path, body)):
+                patch.object(feed.Zenrad, "ask", autospec=True, side_effect=lambda z, path, body=None, tries=2: (new if isinstance(z, feed.OnCloudflare) else old).ask(path, body)):
             feed.feed_leads("t", [lead(A, **{**self.SAME, "lead_type": "Warm"}), lead(B, **self.SAME)], capture.clean_name, from_list=True)
         self.assertEqual(new.sent("leads")[0], {"id": A, "lead_type": "Warm"})
         self.assertEqual((new.sent("leads")[1]["campaign"], len(old.sent("p_leads"))), ("Camp A", 1))
@@ -470,7 +499,7 @@ class PastSite(FakeSite):
         super().__init__(fail=fail)
         self.newest = newest or {}
 
-    def ask(self, path, body=None):
+    def ask(self, path, body=None, tries=2):
         if path in ("history-state", "history", "history-done"):
             self.asked.append((path, body))
             if self.fail and self.fail[0] == path:
