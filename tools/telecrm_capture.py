@@ -112,6 +112,11 @@ RELOAD_STOP = "the view did not go back to its saved columns after reload"
 # Stops that can clear by themselves; every other stop switches the schedule off until a person turns it back on.
 TRANSIENT = ("could not reach the Sheet receiver", "the Sheet receiver did not answer", "could not read robots.txt",
              RELOAD_STOP)
+# The Sheet's script failed and does not say why. Seen once in eight days (29 Dec 2026), and it was over later. So the same request is made once more
+# after a rest; if that fails too, the run ends and the next one tries. The workflow switches the schedule off when it happens four times in a row.
+SHEET_ERROR = "the Sheet receiver refused the request: receiver error"
+REPEAT_AFTER_S = 20
+REPEATABLE = ("watermark", "ids", "upsert")  # reading, and rows that are saved under their own key: twice is the same as once
 
 
 RUN_NOTES: dict = {}  # facts the report must show even when a run stops (e.g. whether the page size was put back)
@@ -624,6 +629,17 @@ def collect(rows_a, rows_b, cols_a, cols_b, found_ids: dict[str, str] | None = N
 # ----- the receiver -----------------------------------------------------------------------------------------------
 
 def call_receiver(url: str, secret: str, payload: dict) -> dict:
+    try:
+        return ask_receiver(url, secret, payload)
+    except Stop as e:
+        if str(e) != SHEET_ERROR or payload.get("action") not in REPEATABLE:
+            raise
+    RUN_NOTES["sheet_errors"] = RUN_NOTES.get("sheet_errors", 0) + 1
+    time.sleep(REPEAT_AFTER_S)
+    return ask_receiver(url, secret, payload)
+
+
+def ask_receiver(url: str, secret: str, payload: dict) -> dict:
     host = urlsplit(url).hostname or ""
     if urlsplit(url).scheme != "https" or host != "script.google.com":
         raise Stop("the receiver address must be an https://script.google.com web app")
@@ -809,11 +825,13 @@ def main() -> int:
     except Stop as e:
         report, code = {"result": "stopped", "reason": str(e), **RUN_NOTES}, 1
         if not str(e).startswith(TRANSIENT):  # needs a person: tell the workflow to switch the schedule off
-            report["schedule_switched_off"] = True
+            flag = "sheet_error" if str(e) == SHEET_ERROR else "pause"  # sheet_error: only when it goes on
+            if flag == "pause":
+                report["schedule_switched_off"] = True
             out = os.environ.get("GITHUB_OUTPUT")
             if out:
                 with open(out, "a", encoding="utf-8") as fh:
-                    fh.write("pause=true\n")
+                    fh.write(flag + "=true\n")
     except Exception as e:  # Playwright messages can quote page content, so keep only the error type
         report, code = {"result": "error", "type": type(e).__name__, **RUN_NOTES}, 1
     text = json.dumps(report, indent=2)

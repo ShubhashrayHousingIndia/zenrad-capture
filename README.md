@@ -141,6 +141,10 @@ access-denied or rate-limit stop during an export switches off the regular captu
 Check TeleCRM in a browser (for a CAPTCHA, an expired password or a changed page), fix it, then Actions > TeleCRM
 capture > Enable workflow.
 
+When the Sheet's own script fails ("receiver error"), nothing is wrong in TeleCRM. The run asks once more after 20 seconds; if that fails
+too it ends, and the next run reads the same time again, so nothing is lost. Only the fourth time in a row switches the schedule off (the owner's
+yes, 29 Dec 2026). Then look at Apps Script > Executions. `sheet_errors` in a report says how often it happened in that run.
+
 ## Updating the receiver
 
 Paste the new `tools/sheet_receiver.gs` into Apps Script and save. For v10, choose `setupArchive` in the editor and press

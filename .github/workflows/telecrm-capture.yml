@@ -5,7 +5,7 @@ name: TeleCRM capture
 # never overlap. A run reads only leads with activity since the previous run.
 # If a run stops for a reason a person must look at (failed login, CAPTCHA, OTP, access denied, rate limit, a changed
 # page, a refused secret), it switches this workflow off, so the login is never retried. Turn it back on in
-# Actions > TeleCRM capture > Enable workflow, after checking TeleCRM.
+# Actions > TeleCRM capture > Enable workflow, after checking TeleCRM. An error of the Sheet's own script switches it off only the fourth time in a row.
 on:
   schedule:
     - cron: "7,37 * * * *"   # minute 7 and 37 of every hour (UTC), away from the busy top of the hour
@@ -71,3 +71,16 @@ jobs:
         run: |
           gh workflow disable "${{ github.workflow }}" -R "${{ github.repository }}"
           echo "The schedule is now off. Check TeleCRM, then Actions > TeleCRM capture > Enable workflow." >> "$GITHUB_STEP_SUMMARY"
+      - name: Switch the schedule off when the Sheet's script fails four times in a row
+        # one failure passes by itself, and the next run tries again (the owner's yes, 29 Dec 2026). This run has not ended yet: the three before it are counted.
+        if: always() && steps.capture.outputs.sheet_error == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          failed=$(gh api "repos/${{ github.repository }}/actions/workflows/telecrm-capture.yml/runs?status=completed&per_page=3" --jq '[.workflow_runs[] | select(.conclusion == "failure")] | length' || echo 3)
+          if [ "$failed" -ge 3 ]; then
+            gh workflow disable "${{ github.workflow }}" -R "${{ github.repository }}"
+            echo "The schedule is now off: the Sheet's script failed four times in a row. Look at the script's executions in Google, then Actions > TeleCRM capture > Enable workflow." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The Sheet's script failed. The next run tries again." >> "$GITHUB_STEP_SUMMARY"
+          fi

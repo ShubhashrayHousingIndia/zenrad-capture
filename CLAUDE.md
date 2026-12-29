@@ -34,6 +34,8 @@ systems, personal data or secrets to any file, commit message or log.
   Respect robots.txt. Keep every loop, wait and page count bounded.
 - Stop on access-denied pages, rate limits, an unexpected login page, OTP or MFA prompts, a failed login and changed
   pages. Never retry a failed login: a stop that needs a person switches the schedule off.
+  One exception (owner, 29 Dec 2026): an error of the Sheet's own script ("receiver error", nothing to do with TeleCRM) switches the
+  capture off only the fourth time in a row. It holds for this one message; every other refusal of the Sheet stops at once.
   In the export job, a problem with the export panel, the report file or the export Sheet switches off the export only
   (owner, 22 Dec 2026); every other stop there switches the capture off too. A new stop counts as the second kind.
 - The username, password, Sheet secret, Zenrad addresses and Zenrad keys are never printed, logged or written to files.
