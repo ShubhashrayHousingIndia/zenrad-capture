@@ -133,6 +133,9 @@ access-denied or rate-limit stop during an export switches off the regular captu
    with only this repository and only "Actions: Read and write", then run `installTimer` once. Every 30 minutes it
    starts a run, unless one is already running or the workflow has switched itself off. It never switches it back on.
    `removeTimer` undoes it.
+   The same timer can write a mail when something is wrong: the workflow is switched off, no run has worked for 75
+   minutes, or GitHub did not answer it twice in a row; and once more when a run has worked again. Set the Script
+   Property `ALERT_TO` to the address (never in a file here), then run `testAlert` once and allow it to send mail.
    Between two of these runs `.github/workflows/telecrm-capture-between.yml` starts one more, so TeleCRM is read about
    every 15 minutes (the owner's yes, 23 Dec 2026). It starts nothing after a failed run or a stop.
 
