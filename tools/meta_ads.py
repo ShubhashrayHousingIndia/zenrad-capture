@@ -36,6 +36,8 @@ RECENT_DAYS, FULL_DAYS, STEP_DAYS = 3, 29, 14
 FULL_EVERY = timedelta(hours=20)
 REFUSED = "Meta refused the key"      # a refused key is tried again after FULL_EVERY, or at once in a run started by hand
 PAGE, MAX_PAGES, SEND_ROWS = 200, 60, 1000
+# Keys of this user are for something else and are never used here (the owner, 30 Dec 2026). Fingerprint of how its name begins.
+NOT_THIS_USER = (7, "2e2c6b2f5ad98d7d8d22baaf3b6df79298ed3b72db169ff3865400ecdae91972")
 TIMEOUT_S, PAUSE_S = 60, 1
 BUSY_PERCENT = 75                     # stop well before Meta's own limit
 SLOW_DOWN = {4, 17, 32, 613, 80000, 80003, 80004}  # Meta: too many requests
@@ -101,6 +103,18 @@ class Meta:
         if code == 2635:
             return Stop("this version of Meta's interface is over: the program needs an update")
         return Stop("Meta answered with error %d" % code if code else "Meta answered HTTP %d" % http)
+
+    def check_user(self) -> None:
+        """Whose key it is, before anything is read with it. The name is compared and goes nowhere."""
+        try:
+            name = self.get("me", fields="name").get("name")
+        except TooMuch:
+            raise Stop("Meta did not answer; the next run tries again") from None
+        if not isinstance(name, str) or not name.strip():
+            raise Stop("Meta does not say whose key it is, so it is not used")
+        start = re.sub(r"[^a-z0-9]", "", name.lower())[:NOT_THIS_USER[0]]
+        if hashlib.sha256(start.encode()).hexdigest() == NOT_THIS_USER[1]:
+            raise Stop("the saved key belongs to a user that is for something else; Zenrad needs a key of its own")
 
     def note(self, headers) -> None:
         try:
@@ -215,6 +229,7 @@ def run(now: datetime | None = None, by_hand: bool = False) -> dict:
         if not by_hand and failed_at and now - failed_at < FULL_EVERY and str(state.get("error") or "").startswith(REFUSED):
             return {"result": "waiting for a new key"}
         meta = Meta(token, os.environ.get("META_APP_SECRET", "").strip())
+        meta.check_user()
         todo, full = spans(state, now, by_hand)
         closed = []  # accounts the key may not read: the others are fetched all the same, and Zenrad says that some are missing
         try:

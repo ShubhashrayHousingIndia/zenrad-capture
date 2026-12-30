@@ -36,11 +36,14 @@ def ad(day, ad_id="77", **kw):
 class FakeMeta:
     """Answers insights questions from a list of ads, two per page, and notes every request."""
 
-    def __init__(self, rows=(), spent=None, fail=None, throttle=0):
+    def __init__(self, rows=(), spent=None, fail=None, throttle=0, name="Somebody"):
+        self.name = name
         self.rows, self.spent, self.fail, self.throttle, self.asked = list(rows), spent or {}, fail, throttle, []
 
     def __call__(self, req, timeout):
         url = urlsplit(req.full_url)
+        if url.path.endswith("/me"):
+            return Answer({"id": "1", **({"name": self.name} if self.name else {})})
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         self.asked.append((url, q, dict(req.header_items())))
         span = json.loads(q["time_range"])
@@ -151,8 +154,28 @@ class Case(unittest.TestCase):
             zenrad = FakeZenrad(self.RECENT)
             report = self.go(FakeMeta([ad("2026-12-22")], fail=lambda s, q, e=error: e()), zenrad)
             with self.subTest(words=words):
-                self.assertEqual((report["result"], words in report["reason"], report["requests"]), ("not updated", True, asked))
+                self.assertEqual((report["result"], words in report["reason"], report["requests"]), ("not updated", True, asked + 1))  # one more: whose key it is
                 self.assertEqual((zenrad.done[0]["ok"], TOKEN in json.dumps([report, zenrad.done])), (False, False))
+
+    def test_a_key_of_the_wrong_user_reads_nothing(self):
+        def tried(name):
+            meta, zenrad = FakeMeta([ad("2026-12-22")], name=name), FakeZenrad(self.RECENT)
+            return self.go(meta, zenrad), meta.asked, zenrad.rows, zenrad.done
+        for name in ("PowerBI_SystemUser", "power bi system user", "Power-BI 2"):
+            report, asked, rows, done = tried(name)
+            self.assertEqual((report["result"], asked, rows, done[0]["ok"]), ("not updated", [], {}, False))
+            self.assertIn("a key of its own", report["reason"])
+            self.assertNotIn(name, json.dumps([report, done]))
+        for name in ("", None):
+            self.assertIn("whose key", tried(name)[0]["reason"])
+        for name in ("Zenrad", "A Person", "Powerful"):
+            self.assertEqual(tried(name)[0]["result"], "updated")
+
+    def test_meta_refuses_to_say_whose_key_it_is(self):
+        for error, words in ((refusal(190, http=401), "refused the key"), (refusal(2), "did not answer")):
+            with self.subTest(words=words):
+                report = self.go(lambda req, timeout, e=error: (_ for _ in ()).throw(e), FakeZenrad(self.RECENT))
+                self.assertEqual((report["result"], words in report["reason"], report["ad_days"]), ("not updated", True, 0))
 
     def test_a_refused_key_is_not_tried_again_and_again(self):
         state = {**self.RECENT, "error": "Meta refused the key: x", "failed_at": "2026-12-23T04:30:00.000Z"}
