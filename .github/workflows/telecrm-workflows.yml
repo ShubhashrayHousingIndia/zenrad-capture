@@ -1,0 +1,60 @@
+name: TeleCRM workflows
+
+# Every night after the exports: what changed in TeleCRM's own workflows and schedules, for the owner's Zenrad (tools/telecrm_workflows.py; the owner's
+# yes of 31 Dec 2026). It only looks, with a login that can only look. What it reads goes to Zenrad alone; the log shows counts. It shares the capture's
+# queue, so the two never run at the same time. A waiting run can lose its place to a newer capture, so there are three starts: once it has read
+# everything, the later ones end before they sign in.
+on:
+  schedule:
+    - cron: "20 21 * * *"   # 02:50 India time
+    - cron: "20 22 * * *"
+    - cron: "20 23 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write   # only to switch jobs off after a stop that needs a person
+
+concurrency:
+  group: telecrm-capture
+  cancel-in-progress: false
+
+jobs:
+  look:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50   # the first night opens all of them, later ones about a dozen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cache the browser download
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-1.55.0-chromium-ubuntu-24.04
+      - name: Install Playwright
+        run: |
+          pip install playwright==1.55.0
+          if [ "${{ steps.browser-cache.outputs.cache-hit }}" = "true" ]; then
+            python -m playwright install-deps chromium
+          else
+            python -m playwright install --with-deps chromium
+          fi
+      - name: Read what changed
+        id: look
+        env:
+          TELECRM_USER: ${{ secrets.TELECRM_USER }}
+          TELECRM_PASS: ${{ secrets.TELECRM_PASS }}
+          ZENRAD_SITE: ${{ secrets.ZENRAD_SITE }}
+          ZENRAD_SITE_KEY: ${{ secrets.ZENRAD_SITE_KEY }}
+        run: python tools/telecrm_workflows.py
+      - name: Switch this job and the capture off after a sign-in, CAPTCHA, access or rate-limit stop
+        if: always() && steps.look.outputs.pause_capture == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow disable "TeleCRM workflows" -R "${{ github.repository }}"
+          gh workflow disable "TeleCRM capture" -R "${{ github.repository }}"
+          echo "The nightly look and the capture are now off. Check TeleCRM, then re-enable both in Actions." >> "$GITHUB_STEP_SUMMARY"

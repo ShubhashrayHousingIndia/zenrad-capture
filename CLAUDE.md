@@ -19,6 +19,10 @@ systems, personal data or secrets to any file, commit message or log.
   change, handover and WhatsApp message with its delivery word since the start. Never a customer's number, an email address or the text.
   On 23 Dec 2026 the owner approved copying what their Meta ads cost into their own Zenrad (`tools/meta_ads.py`): read-only, from
   graph.facebook.com alone, the key only in a header and only as a GitHub secret, never a name, an account or an amount in a log.
+  On 31 Dec 2026 the owner approved reading TeleCRM's own workflows and schedules every night (`tools/telecrm_workflows.py`): read-only,
+  nothing is clicked but the menu, the pages of a list and the name of a workflow, every request that would change something is
+  refused, and what is read goes to their own Zenrad alone, without mail addresses and with only the end of long numbers. The log
+  shows counts and TeleCRM's own interface words, never a name, a message or a setting.
 - Never guess TeleCRM fields; look first, with the owner's yes.
 - Do not change TeleCRM, the Google Sheet receiver or the schedule without the owner's yes.
 - Keep replies short and plain.
