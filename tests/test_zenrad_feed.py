@@ -349,7 +349,7 @@ class SafetyTests(FeedCase):
 
 class DetailTests(FeedCase):
     """Lead type, campaign, follow-up and site visits: only for Zenrad on Cloudflare."""
-    HAS = {"lead_type": "Hot", "rating": 4, "captures": 2, "campaign": "Camp A", "ad_set": "Set A", "ad": "Ad A",
+    HAS = {"lead_type": "Hot", "rating": 4, "captures": 2, "campaign": "Camp A", "utm_campaign": None, "ad_set": "Set A", "ad": "Ad A",
            "follow_up_at": "2026-12-23T04:30:00.000Z", "visit_planned_at": None, "visit_done_at": None,
            "enquired_at": "2026-12-20T04:30:00.000Z", "whatsapp_in_at": None}
     SAME = {"lead_type": "Hot", "rating": "4", "captures": "2", "campaign": " Camp  A", "ad_set": "Set A", "ad": "Ad A",
@@ -408,6 +408,18 @@ class HookTests(FeedCase):
                           "live_last_call_at": "2026-12-21T07:30:05Z"})
         self.assertEqual((second["rating"], second["visit_done_at"], "captures" in second), ("3", "2026-12-21T12:10:00Z", False))
         self.assertEqual((second["enquired_at"], "whatsapp_in_at" in second), ("2026-12-21T03:30:00Z", False))
+
+    def test_the_utm_campaign_comes_along_when_the_export_has_it(self):
+        self.enterContext(patch.dict(os.environ, {"ZENRAD_URL": "", "ZENRAD_SITE": SITE, "ZENRAD_SITE_KEY": SITE_KEY}))
+        for name, taken in (("UTM Campaign", True), ("utm_campaign", True), ("Campaign (UTM)", True), ("UTM Campaign Name", True), ("UTM Source", False), ("Campaign", False)):
+            site = FakeSite()
+            header = [*export.ZENRAD_LEAD.values(), "Facebook Campaign", name]
+            row, old, bare = ([{"Lead id": i, "Created On": "20/12/2026 10:05:30", name: utm, "Facebook Campaign": "_"}.get(col, "") for col in header]
+                              for i, utm in ((A, "Camp B"), (B, "Camp C"), ("c" * 24, "_")))
+            with patch.object(feed.Zenrad, "ask", side_effect=site.ask):
+                self.assertEqual(export.feed_zenrad("leads", header, [row, old, bare], [row], NOW)["result"], "updated")
+            sent = [(one["id"], one.get("utm_campaign"), "campaign" in one) for one in site.sent("leads")]
+            self.assertEqual(sent, [(A, "Camp B", False), (B, "Camp C", False)] if taken else [(A, None, False)], name)
 
     def test_the_last_whatsapp_message_only_moves_forward(self):
         for new, sent in (("12:31:40", None), ("12:31:00", None), ("09:00:00", None), ("12:32:20", "2026-12-21T07:02:20Z"), ("", None)):

@@ -83,6 +83,7 @@ ZENRAD_MORE = {"lead_type": "Lead Type", "rating": "Rating", "captures": "Captur
                "ad_set": "Facebook Ad Set Name", "ad": "Facebook Ad", "follow_up_at": "Next Follow-up On",
                "visit_planned_at": "Site Visit Schedule Date", "visit_done_at": "Site Visit Done Date",
                "enquired_at": "Captured On", "whatsapp_in_at": "Last Incoming WhatsApp On"}
+UTM_CAMPAIGN = re.compile(r"^\s*(utm[ _-]*campaign([ _-]*name)?|campaign[ _-]*\(?utm\)?)\s*$", re.I)  # the other field a campaign can stand in
 BULK = {"Lead id", "Batch Names", "Last Outgoing WhatsApp On"}  # who got which WhatsApp message to many: names and times, never a text
 ZENRAD_CALL = {"lead_id": "Lead id", "direction": "Call Type", "duration": "Duration(in sec)", "outcome": "Feedback"}
 ZENRAD_CALLS = {"calls_sim": {**ZENRAD_CALL, "call_time": "Call Start Time", "agent": "Caller name"},
@@ -554,6 +555,12 @@ def feed_zenrad(key: str, header: list[str], body: list[list[str]], recent: list
         return {"result": "not updated", "reason": "a column Zenrad needs is missing from the export"}
     if key == "leads":
         fields = fields | {name: col for name, col in ZENRAD_MORE.items() if col in header}
+        utm = [col for col in header if UTM_CAMPAIGN.match(col)]
+        if utm:
+            fields = fields | {"utm_campaign": utm[0]}
+            here, lead, link = {id(row) for row in recent}, header.index("Lead id"), header.index(utm[0])
+            # a campaign that only stands in this field is as good for a lead of months ago
+            recent = recent + [row for row in body if id(row) not in here and row[lead] and zenrad_feed.blank(row[link])]
     at = {name: header.index(col) for name, col in fields.items()}
     dates = [name for name in ("created_at", "status_changed_at", "first_call", "call_time", *zenrad_feed.MORE_TIMES) if name in at]
     rows = []

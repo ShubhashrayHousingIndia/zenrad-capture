@@ -27,7 +27,7 @@ BLANK = {"", "-", "--", "\u2014", "_", "__empty__"}  # how TeleCRM shows "nothin
 LEAD_FIELDS = ("name", "source", "project", "assignee", "created_at", "status", "lost_reason", "status_changed_at")
 # Only Zenrad on Cloudflare has a place for these. The times among them come last.
 MORE_TIMES = ("follow_up_at", "visit_planned_at", "visit_done_at", "enquired_at", "whatsapp_in_at", "live_last_call_at")
-MORE_FIELDS = ("lead_type", "rating", "captures", "campaign", "ad_set", "ad", *MORE_TIMES)
+MORE_FIELDS = ("lead_type", "rating", "captures", "campaign", "utm_campaign", "ad_set", "ad", *MORE_TIMES)
 READ_LEADS, PAGE = 150, 1000       # leads per question; rows per answer (the database's own limit)
 SEND_LEADS, SEND_CALLS = 500, 1500  # rows per import
 CALL_DAYS, MAX_CALL_DAYS = 10, 120  # calls are compared this far back, further when Zenrad has fallen behind
